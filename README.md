@@ -1,70 +1,42 @@
-# cureco-inference-core
+# Cureco Inference SDK
 
-Cureco学習プラットフォームでエクスポートしたONNXモデルを使用して、画像分類などの推論を実行するためのPythonパッケージです。
+ONNXモデルを組み込むための推論SDKと、実行形式でも使えるC#サンプルアプリです。
 
-## 特徴
+| 目的 | 入口 |
+| --- | --- |
+| アプリで推論する | [簡易アプリ](docs/inference-app/README.md) |
+| Pythonへ組み込む | [Python SDK](docs/sdk/python.md) |
+| C / C++へ組み込む | [Native SDK](docs/sdk/native.md) |
+| C#へ組み込む | [C# SDK](docs/sdk/csharp.md) |
+| ソースからビルドする | [ビルドと配布](docs/building/README.md) |
 
-- **ハードウェア自動検出**: NPU/GPU/CPUを自動検出し、最適なExecution Providerを選択
-- **前処理・後処理の自動化**: モデルメタデータから正規化パラメータやクラスマッピングを自動読み取り
-- **拡張可能な設計**: 抽象基底クラスを継承して、独自の推論タイプを追加可能
+配布物は[GitHub Releases](https://github.com/cureco/cureco-inference-core/releases)から取得してください。
+アプリZIPは署名なしです。Windowsの発行元確認・警告については[利用手順](docs/inference-app/README.md)を確認してください。
+wheel・NuGetもRelease添付ファイルから取得します。PyPI/NuGet.orgで同じバージョンが公開されているとは限りません。
+初期検証対象はWindows x64 / CPUです。他のOS・アクセラレータは対象環境で検証後に対応を明示します。
 
-## インストール
+## 構成
 
-```bash
-pip install cureco-inference-core
+```text
+sdk/
+  native/                  C++共通実装、C ABI、C++ラッパー
+  python/                  Pythonバインディング・wheelビルド
+  csharp/                  C#バインディング・NuGetビルド
+examples/
+  python/minimal/          GUIなしの最小サンプル
+  c/minimal/
+  cpp/minimal/
+  csharp/minimal/
+  csharp/inference-app/    C#アプリ、Visual Studio solution、テスト、installer
+tests/integration/         合成モデルによる横断テスト
+docs/                     利用・組み込み・ビルド手順
+.github/                  公開ソース検査とビルドCI
 ```
 
-GPU (CUDA) を使用する場合:
+推論処理はsdk/nativeに一本化しています。PythonとC#は同じネイティブSDKを呼びます。
+簡易アプリもSDK利用例であり、配布NuGetを参照します。
+分類、物体検出、セマンティックセグメンテーションに対応します。
+任意のONNXが使えるわけではありません。[モデル契約](docs/sdk/model-contract.md)を確認してください。
 
-```bash
-pip install cureco-inference-core[gpu]
-```
-
-DirectML (Windows GPU) を使用する場合:
-
-```bash
-pip install cureco-inference-core[directml]
-```
-
-## クイックスタート
-
-```python
-from PIL import Image
-from cureco_inference_core import CurecoInference
-
-engine = CurecoInference()
-engine.load_model("model.onnx")
-
-image = Image.open("test.jpg").convert("RGB")
-results = engine.inference(image, params=[1.0])
-
-for result in results:
-    print(f"{result['label']}: {result['confidence']:.2%}")
-```
-
-## メタデータの軽量読み取り
-
-推論セッションを起動せずに、モデルのクラス名だけを取得できます。
-
-```python
-classes = CurecoInference.read_classes("model.onnx")
-print(classes)  # ['cat', 'dog', 'bird']
-```
-
-## 対応 Execution Provider
-
-優先順位順:
-
-| Provider | ハードウェア |
-|---|---|
-| QNNExecutionProvider | Qualcomm NPU |
-| VitisAIExecutionProvider | AMD Ryzen AI |
-| OpenVINOExecutionProvider | Intel NPU |
-| CUDAExecutionProvider | NVIDIA GPU |
-| DmlExecutionProvider | DirectML (Windows GPU) |
-| RKNPUExecutionProvider | Rockchip NPU |
-| CPUExecutionProvider | CPU (フォールバック) |
-
-## ライセンス
-
-MIT
+ソースは[MIT](LICENSE)。依存ライブラリのライセンスも配布物に同梱します。
+信頼できるモデルのみを使用し、[セキュリティ方針](SECURITY.md)を確認してください。
