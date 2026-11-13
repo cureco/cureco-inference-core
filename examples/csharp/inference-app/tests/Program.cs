@@ -19,12 +19,13 @@ try
     Check(firstToken.Length == 64, "Initial token missing");
     Check(Settings.Load().EnsureToken().Token() == firstToken, "Token changed after restart");
     Check(!File.ReadAllText(Path.Combine(tokenTestDirectory, "settings.json")).Contains(firstToken), "Token saved as plaintext");
-    var configured = initial with { ModelPath = "example.onnx", Port = 9000, StartMinimized = true };
+    var configured = initial with { ModelPath = "example.onnx", Parameters = new float[] { 1, 2, 3 }, Port = 9000, StartMinimized = true };
     configured.Save();
     var rotated = Settings.Load().RegenerateToken();
     Check(rotated.Token() != firstToken && rotated.Token().Length == 64, "Token was not regenerated");
     Check(Settings.Load().EnsureToken().Token() == rotated.Token(), "Regenerated token was not persisted");
     Check(rotated.ModelPath == configured.ModelPath && rotated.Port == 9000 && rotated.StartMinimized, "Token rotation changed startup settings");
+    Check(rotated.Parameters.SequenceEqual(configured.Parameters), "Parameter settings not preserved");
     Environment.SetEnvironmentVariable("CURECO_INFERENCE_SETTINGS_DIR", Path.Combine(tokenTestDirectory, "settings.json", "invalid"));
     try { rotated.RegenerateToken(); throw new Exception("Saved token to invalid directory"); }
     catch (IOException) { }
@@ -44,6 +45,7 @@ Directory.CreateDirectory(exportDirectory);
 foreach (string task in new[] { "classification", "detection", "segmentation" })
 {
     using var session = new InferenceSession(Path.Combine(args[0], task + ".onnx"));
+    Check(session.ParameterNames.Count == 0, "Image-only model requires parameters");
     var output = session.Infer(image);
     Check(output.Data.GetProperty("task").GetString() == task, "Wrong task");
     if (task == "segmentation") Check(output.Mask?.Length == 4, "Wrong mask size");
@@ -78,8 +80,34 @@ foreach (string task in new[] { "classification", "detection", "segmentation" })
     Check(!Directory.EnumerateFiles(exportDirectory, "*.tmp").Any(), "Temporary export left behind");
 }
 Console.WriteLine("PASS: JSON/PNG roundtrip for three tasks and existing-file protection on save failure");
-try { using var rejected = new InferenceSession(Path.Combine(args[0], "parameters.onnx")); throw new Exception("Accepted auxiliary input"); }
-catch (NotSupportedException) { }
+using (var parameterSession = new InferenceSession(Path.Combine(args[0], "parameters.onnx")))
+{
+    Check(parameterSession.ParameterNames.SequenceEqual(new[] { "weight", "height", "length" }), "Parameter names/order mismatch");
+    foreach (var invalidParameters in new float[]?[] { null, Array.Empty<float>(), new float[] { 1 }, new float[] { 1, 2, float.NaN }, new float[] { float.PositiveInfinity, 2, 3 } })
+    {
+        try { parameterSession.Infer(image, invalidParameters); throw new Exception("Accepted missing/invalid parameters"); }
+        catch (ArgumentException) { }
+    }
+    var baseline = parameterSession.Infer(image, new float[] { 0, 0, 0 });
+    var changed = parameterSession.Infer(image, new float[] { 0, 20, 0 });
+    Check(baseline.Data.GetRawText() != changed.Data.GetRawText(), "Parameters did not affect inference");
+    using var parameterListener = new TcpListener(IPAddress.Loopback, 0);
+    parameterListener.Start(); int parameterPort = ((IPEndPoint)parameterListener.LocalEndpoint).Port; parameterListener.Stop();
+    string parameterToken = new('B', 64);
+    try { await using var invalidServer = await ApiServer.StartAsync(parameterSession, parameterPort, parameterToken); throw new Exception("API started without required parameters"); }
+    catch (ArgumentException) { }
+    float[] fixedValues = { 0, 20, 0 };
+    await using var parameterServer = await ApiServer.StartAsync(parameterSession, parameterPort, parameterToken, parameters: fixedValues);
+    fixedValues[1] = 0;
+    using var parameterClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{parameterPort}"), Timeout = TimeSpan.FromSeconds(10) };
+    parameterClient.DefaultRequestHeaders.Authorization = new("Bearer", parameterToken);
+    using var content = new ByteArrayContent(png); content.Headers.ContentType = new("image/png");
+    using var response = await parameterClient.PostAsync("/infer", content);
+    Check(response.IsSuccessStatusCode, "Parameter API inference failed");
+    using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    Check(body.RootElement.GetProperty("result").GetRawText() == changed.Data.GetRawText(), "API did not retain a parameter snapshot");
+}
+Console.WriteLine("PASS: named auxiliary parameters, required values, finite validation, inference and API snapshot");
 try { InferenceSession.Decode(new byte[0]); throw new Exception("Accepted empty image"); }
 catch (InvalidDataException) { }
 string token = new('A', 64);
@@ -106,7 +134,7 @@ using (var origin = await client.GetAsync("/health")) Check(origin.StatusCode ==
 client.DefaultRequestHeaders.Remove("Origin");
 client.DefaultRequestHeaders.Host = "example.com";
 using (var host = await client.GetAsync("/health")) Check(host.StatusCode == HttpStatusCode.Forbidden, "Host not rejected");
-Console.WriteLine("PASS: three tasks, renderer, auxiliary-input rejection, protected settings, API authentication/inference/origin/host");
+Console.WriteLine("PASS: three tasks, renderer, auxiliary inputs, protected settings, API authentication/inference/origin/host");
 Exception? windowError = null;
 var ui = new Thread(() =>
 {
@@ -114,7 +142,30 @@ var ui = new Thread(() =>
     {
         var application = new System.Windows.Application();
         var window = new MainWindow(new Settings().WithToken(token));
-        window.Loaded += (_, _) => window.Dispatcher.BeginInvoke(new Action(window.Close));
+        window.Loaded += async (_, _) =>
+        {
+            try
+            {
+                var load = typeof(MainWindow).GetMethod("LoadModel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var read = typeof(MainWindow).GetMethod("ReadParameters", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var panel = (System.Windows.Controls.StackPanel)window.FindName("ParameterPanel");
+                var fields = (System.Windows.Controls.StackPanel)window.FindName("ParameterFields");
+                await (Task)load.Invoke(window, new object[] { Path.Combine(args[0], "parameters.onnx"), false })!;
+                Check(panel.Visibility == System.Windows.Visibility.Visible, "Parameter panel hidden");
+                var boxes = fields.Children.OfType<System.Windows.Controls.TextBox>().ToArray();
+                Check(boxes.Length == 3 && boxes.All(box => box.Text == ""), "Parameter fields/defaults incorrect");
+                try { read.Invoke(window, null); throw new Exception("Blank parameter accepted"); }
+                catch (System.Reflection.TargetInvocationException error) when (error.InnerException is ArgumentException) { }
+                for (int i = 0; i < boxes.Length; i++) boxes[i].Text = (i + 1).ToString();
+                Check(((float[])read.Invoke(window, null)!).SequenceEqual(new float[] { 1, 2, 3 }), "GUI parameter order incorrect");
+                await (Task)load.Invoke(window, new object[] { Path.Combine(args[0], "parameters.onnx"), false })!;
+                Check(fields.Children.OfType<System.Windows.Controls.TextBox>().All(box => box.Text == ""), "New model reused parameter values");
+                await (Task)load.Invoke(window, new object[] { Path.Combine(args[0], "classification.onnx"), false })!;
+                Check(panel.Visibility == System.Windows.Visibility.Collapsed && fields.Children.Count == 0, "Image-only model retained parameter fields");
+            }
+            catch (Exception error) { windowError = error; }
+            finally { window.Close(); }
+        };
         application.Run(window);
     }
     catch (Exception error) { windowError = error; }
@@ -123,7 +174,7 @@ ui.SetApartmentState(ApartmentState.STA);
 ui.Start();
 if (!ui.Join(TimeSpan.FromSeconds(10))) throw new Exception("GUI shutdown timed out");
 if (windowError != null) throw new Exception("GUI lifecycle failed", windowError);
-Console.WriteLine("PASS: GUI startup and asynchronous shutdown");
+Console.WriteLine("PASS: GUI conditional parameter fields, validation, model switch reset and asynchronous shutdown");
 if (args.Length == 2)
 {
     string settingDirectory = Path.Combine(Path.GetFullPath(args[0]), "settings-" + Guid.NewGuid().ToString("N"));
@@ -132,7 +183,7 @@ if (args.Length == 2)
     try
     {
         Environment.SetEnvironmentVariable("CURECO_INFERENCE_SETTINGS_DIR", settingDirectory);
-        var saved = new Settings { ModelPath = Path.GetFullPath(Path.Combine(args[0], "classification.onnx")), Port = headlessPort }.WithToken(token);
+        var saved = new Settings { ModelPath = Path.GetFullPath(Path.Combine(args[0], "parameters.onnx")), Parameters = new float[] { 0, 20, 0 }, Port = headlessPort }.WithToken(token);
         saved.Save();
         Check(Settings.Load().ModelPath == saved.ModelPath, "Settings roundtrip failed");
         var start = new System.Diagnostics.ProcessStartInfo(Path.GetFullPath(args[1]), "--serve")
@@ -153,6 +204,9 @@ if (args.Length == 2)
                     await Task.Delay(100);
                 }
                 Check(ready && process.MainWindowHandle == IntPtr.Zero, "Headless automatic startup failed");
+                using var content = new ByteArrayContent(png); content.Headers.ContentType = new("image/png");
+                using var inferenceReply = await probe.PostAsync("/infer", content);
+                Check(inferenceReply.IsSuccessStatusCode, "Headless parameter inference failed");
             }
             finally { if (!process.HasExited) process.Kill(); await process.WaitForExitAsync(); }
         }

@@ -23,6 +23,11 @@
        <TextBlock Text="2  画像" FontSize="18" FontWeight="SemiBold"/>
        <Button Content="画像を開く…" Click="OpenImage"/>
        <TextBlock x:Name="ImageName" Text="PNG / JPEG / BMP" TextWrapping="Wrap" Margin="0,4,0,12"/>
+       <StackPanel x:Name="ParameterPanel" Visibility="Collapsed" Margin="0,0,0,12">
+        <TextBlock Text="このモデルに必要な補助パラメータ" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock Text="学習時と同じ単位で入力してください（小数点は .）。値は自動補完しません。" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,8"/>
+        <StackPanel x:Name="ParameterFields"/>
+       </StackPanel>
        <Button Content="推論を実行" Click="RunInference" Background="#3155A0" Foreground="White" FontWeight="SemiBold"/>
        <UniformGrid Columns="2"><Button Content="JSON保存" ToolTip="推論結果とマスクを保存" Click="SaveJson"/><Button Content="PNG保存" ToolTip="表示画像を保存" Click="SavePng"/></UniformGrid>
       </StackPanel>

@@ -14,9 +14,10 @@ public sealed class ApiServer : IAsyncDisposable
     readonly WebApplication app;
     readonly SemaphoreSlim gate = new(1, 1);
     ApiServer(WebApplication app) => this.app = app;
-    public static async Task<ApiServer> StartAsync(InferenceSession session, int port, string token, CancellationToken cancel = default)
+    public static async Task<ApiServer> StartAsync(InferenceSession session, int port, string token, CancellationToken cancel = default, float[]? parameters = null)
     {
         if (port < 1024 || port > 65535 || token.Length < 32) throw new ArgumentException("Invalid port or API token");
+        var fixedParameters = session.ValidateParameters(parameters);
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders(); // Never write request bodies or bearer tokens to logs.
         builder.WebHost.ConfigureKestrel(options =>
@@ -54,7 +55,7 @@ public sealed class ApiServer : IAsyncDisposable
                     if (data.Length + count > InferenceSession.MaxBytes) return Results.StatusCode(413);
                     data.Write(buffer, 0, count);
                 }
-                var result = await Task.Run(() => session.Infer(InferenceSession.Decode(data.ToArray())), context.RequestAborted);
+                var result = await Task.Run(() => session.Infer(InferenceSession.Decode(data.ToArray()), fixedParameters), context.RequestAborted);
                 return Results.Json(new { result = result.Data, mask = result.Mask });
             }
             catch (OperationCanceledException) { return Results.StatusCode(499); }

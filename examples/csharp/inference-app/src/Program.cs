@@ -33,7 +33,7 @@ public static class Program
         using var session = new InferenceSession(settings.ModelPath);
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        await using var server = await ApiServer.StartAsync(session, settings.Port, settings.Token(), stop.Token);
+        await using var server = await ApiServer.StartAsync(session, settings.Port, settings.Token(), stop.Token, settings.Parameters);
         try { await Task.Delay(Timeout.Infinite, stop.Token); } catch (OperationCanceledException) { }
         return 0;
     }

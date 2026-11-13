@@ -12,7 +12,7 @@ ONNXメタデータcureco_contractにJSONで保存します。
 
 画像入力はimg_tensor、float32 NCHW、3チャネル、固定のモデル入力高さ・幅です。
 1回の呼び出しは画像1枚です。分類の補助入力にはparam_tensorを使いSDKからfloat配列を渡します。
-簡易アプリは補助入力が必要なモデルを拒否します。
+簡易アプリは補助入力が必要なモデルだけ数値入力欄を表示します。未入力の値は自動補完しません。
 
 前処理はSDKでRGB、bicubic/antialias stretch resize、1/255スケール、
 指定時に3チャネルmean/std正規化を行います。

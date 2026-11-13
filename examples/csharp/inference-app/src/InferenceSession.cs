@@ -10,17 +10,19 @@ public sealed class InferenceSession : IDisposable
     public const int MaxPixels = 16 * 1024 * 1024;
     public const int MaxBytes = 20 * 1024 * 1024;
     readonly Engine engine;
+    public IReadOnlyList<string> ParameterNames { get; }
     public InferenceSession(string path)
     {
         engine = new Engine(path);
         try
         {
-            foreach (var input in engine.ModelInfo.GetProperty("inputs").EnumerateArray())
-            {
-                var shape = input.GetProperty("shape");
-                if (shape.GetArrayLength() != 4 && (shape.GetArrayLength() != 2 || shape[1].GetInt64() != 0))
-                    throw new NotSupportedException("This app accepts image-only models. Use the SDK for models requiring auxiliary inputs.");
-            }
+            var info = engine.ModelInfo;
+            int count = info.GetProperty("inputs").EnumerateArray()
+                .Where(input => input.GetProperty("shape").GetArrayLength() == 2)
+                .Sum(input => input.GetProperty("shape")[1].GetInt32());
+            var names = info.GetProperty("parameter_names").EnumerateArray().Select(name => name.GetString()!).ToArray();
+            ParameterNames = Array.AsReadOnly(Enumerable.Range(0, count)
+                .Select(i => i < names.Length ? names[i] : $"パラメータ {i + 1}").ToArray());
         }
         catch { engine.Dispose(); throw; }
     }
@@ -39,6 +41,14 @@ public sealed class InferenceSession : IDisposable
         preview.Freeze();
         return new DecodedImage(pixels, bitmap.PixelWidth, bitmap.PixelHeight, preview);
     }
-    public InferenceResult Infer(DecodedImage image) => engine.Infer(image.Pixels, image.Width, image.Height, image.Width * 3, Cureco.Inference.PixelFormat.BGR);
+    public float[] ValidateParameters(float[]? parameters)
+    {
+        var values = parameters?.ToArray() ?? Array.Empty<float>();
+        if (values.Length != ParameterNames.Count || values.Any(value => !float.IsFinite(value)))
+            throw new ArgumentException($"このモデルには有限の数値を {ParameterNames.Count} 個指定してください。補助パラメータを確認してください。");
+        return values;
+    }
+    public InferenceResult Infer(DecodedImage image, float[]? parameters = null) => engine.Infer(
+        image.Pixels, image.Width, image.Height, image.Width * 3, Cureco.Inference.PixelFormat.BGR, ValidateParameters(parameters));
     public void Dispose() => engine.Dispose();
 }

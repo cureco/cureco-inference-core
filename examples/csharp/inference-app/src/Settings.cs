@@ -7,6 +7,7 @@ namespace Cureco.InferenceApp;
 public sealed record Settings
 {
     public string ModelPath { get; init; } = "";
+    public float[] Parameters { get; init; } = Array.Empty<float>();
     public int Port { get; init; } = 8765;
     public bool StartServer { get; init; }
     public bool StartMinimized { get; init; }
