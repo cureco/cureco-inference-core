@@ -481,8 +481,8 @@ static void detections(ci_engine &e, std::vector<Ort::Value> &output, const Regi
     auto labels = output[1].GetTensorData<int64_t>();
     auto scores = output[2].GetTensorData<float>();
     for (size_t i = 0; i < n; ++i) {
-        require(std::isfinite(scores[i]) && scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0,
-                "Invalid detection result");
+        require(std::isfinite(scores[i]), "Non-finite score");
+        require(scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0, "Invalid detection result");
         for (int c = 0; c < 4; ++c)
             require(std::isfinite(boxes[i * 4 + c]), "Non-finite box");
         if (scores[i] < threshold)

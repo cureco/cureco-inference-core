@@ -277,6 +277,17 @@ def test_invalid_run_options(tmp_path, options):
         assert code != 0 and not result.value
 
 
+def test_nonfinite_detection_score_is_reported(tmp_path):
+    path = write_model(tmp_path/'det.onnx', 'detection')
+    data = path.read_bytes()
+    marker = np.array([0.9, 0.1], np.float32).tobytes()
+    path.write_bytes(data.replace(marker, np.array([np.nan, 0.1], np.float32).tobytes(), 1))
+    with NativeInference() as native:
+        native.load_model(path)
+        with pytest.raises(RuntimeError, match='Non-finite score'):
+            native.inference(Image.new('RGB', (24, 16)))
+
+
 def test_tiling_rejected_for_classification(engine, tmp_path):
     engine.load_model(str(write_model(tmp_path/'cls.onnx')))
     with pytest.raises(RuntimeError, match='Tiling'):
