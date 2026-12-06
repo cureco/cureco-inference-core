@@ -168,6 +168,25 @@ static std::unique_ptr<Ort::Session> open_session(const json &config, const char
     auto model = read_model(path);
     return std::make_unique<Ort::Session>(environment(), model.data(), model.size(), opts);
 }
+// A declared signature matches the session when names, dtypes and ranks agree and
+// every fixed dimension is equal. A symbolic or unknown declared dimension accepts
+// any value: ONNX Runtime may resolve it to a constant through shape inference.
+static bool compatible(const json &declared, const json &actual) {
+    if (!declared.is_array() || declared.size() != actual.size())
+        return false;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        auto &d = declared[i], &a = actual[i];
+        if (!d.is_object() || d.value("name", json()) != a["name"] || d.value("dtype", json()) != a["dtype"])
+            return false;
+        auto shape = d.value("shape", json());
+        if (!shape.is_array() || shape.size() != a["shape"].size())
+            return false;
+        for (size_t k = 0; k < shape.size(); ++k)
+            if (shape[k].is_number_integer() && shape[k] != a["shape"][k])
+                return false;
+    }
+    return true;
+}
 static void load(ci_engine &e, const char *path, const char *options) {
     auto config = json::parse(options ? options : "{}");
     require(config.is_object(), "Options must be a JSON object");
@@ -243,7 +262,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
         require(!e.metadata.contains("dataset_type") || e.metadata["dataset_type"] == e.task,
                 "Task metadata mismatch");
         require(c.value("image_layout", "") == "NCHW", "Only NCHW is supported");
-        require(c.at("inputs") == ins && c.at("outputs") == outs, "ONNX signature mismatch");
+        require(compatible(c.at("inputs"), ins) && compatible(c.at("outputs"), outs), "ONNX signature mismatch");
     } else
         require(e.task == "classification" || e.task.empty(), "Detection/segmentation require a v1 contract");
     if (e.task.empty())

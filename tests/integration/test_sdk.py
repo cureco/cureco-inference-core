@@ -180,6 +180,20 @@ def test_native_errors_and_failed_reload(tmp_path):
                 native.inference(Image.new('RGB', (2,2)), confidence_threshold=threshold)
 
 
+def test_symbolic_contract_dimensions_accept_resolved_shapes(engine, tmp_path):
+    # Declared symbolic dimensions match whatever ONNX Runtime resolves them to.
+    def symbolic(c, m):
+        c['outputs'][0]['shape'] = ['num_detections', 4]
+        c['outputs'][1]['shape'] = ['num_detections']
+        c['outputs'][2]['shape'] = [None]
+    engine.load_model(str(write_model(tmp_path/'sym.onnx', 'detection', mutate=symbolic)), ['CPUExecutionProvider'])
+    assert engine.inference(Image.new('RGB', (24, 16)))[0]['class_id'] == 1
+    def fixed(c, m):
+        c['outputs'][0]['shape'] = [3, 4]
+    with pytest.raises(RuntimeError, match='signature'):
+        engine.load_model(str(write_model(tmp_path/'fixed.onnx', 'detection', mutate=fixed)), ['CPUExecutionProvider'])
+
+
 def test_automatic_provider_selection(tmp_path):
     path = write_model(tmp_path/'auto.onnx')
     with NativeInference() as native:

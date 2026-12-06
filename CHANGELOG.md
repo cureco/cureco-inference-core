@@ -11,6 +11,8 @@
 - Windows packages bundle the DirectML build of ONNX Runtime.
 - Models are read by the SDK and passed to ONNX Runtime from memory, so non-ASCII
   model paths work on every Windows build. Models with external data files are not supported.
+- Contract signatures: symbolic or unknown declared dimensions accept the concrete
+  sizes ONNX Runtime resolves; fixed dimensions, names, dtypes and ranks must match.
 - Linux x64 wheels: cureco-inference-core (CPU) and cureco-inference-core-gpu (CUDA 13).
 - Classification results list every class, highest confidence first, with class_id.
 
