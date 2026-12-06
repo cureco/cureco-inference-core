@@ -46,6 +46,7 @@ class SegmentationResult(TypedDict):
     classes: dict[str, str]
     mask_policy: dict[str, Any] | None
     mask: NDArray[np.int32]
+    confidence: NDArray[np.float32]
 
 
 InferenceResult: TypeAlias = list[ClassificationResult] | list[DetectionResult] | SegmentationResult

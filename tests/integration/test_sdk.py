@@ -266,6 +266,142 @@ def test_named_native_parameters(tmp_path):
             native.inference(image, {'weight': 0})
 
 
+def write_sliced_detector(path, size=8, threshold=0.5):
+    """Detector that reports one box around the bright pixels of its input window.
+
+    Small bright spots vanish when a large image is shrunk to the model size but survive
+    when the image is cut into model-sized windows.
+    """
+    inputs = [H.make_tensor_value_info('img_tensor', T.FLOAT, [1, 3, size, size])]
+    names = ['boxes', 'labels', 'scores']
+    outputs = [H.make_tensor_value_info('boxes', T.FLOAT, [1, 4]),
+               H.make_tensor_value_info('labels', T.INT64, [1]),
+               H.make_tensor_value_info('scores', T.FLOAT, [1])]
+    const = lambda n, v: H.make_node('Constant', [], [n], value=numpy_helper.from_array(np.asarray(v)))
+    nodes = [
+        H.make_node('ReduceMax', ['img_tensor'], ['peak'], axes=[1, 2, 3], keepdims=0),
+        const('half', np.array(threshold, np.float32)),
+        H.make_node('Greater', ['peak', 'half'], ['hit']),
+        H.make_node('Cast', ['hit'], ['hitf'], to=T.FLOAT),
+        H.make_node('Mul', ['peak', 'hitf'], ['score1']),
+        const('one', np.array([1], np.int64)),
+        H.make_node('Reshape', ['score1', 'one'], ['scores']),
+        const('labels', np.array([0], np.int64)),
+        const('boxes', np.array([[0, 0, size, size]], np.float32)),
+    ]
+    model = H.make_model(H.make_graph(nodes, 'sliced', inputs, outputs), opset_imports=[H.make_opsetid('', 17)], ir_version=8)
+    def sig(items):
+        return [dict(name=v.name, dtype=T.DataType.Name(v.type.tensor_type.elem_type).lower(),
+                     shape=[d.dim_value if d.HasField('dim_value') else d.dim_param or None for d in v.type.tensor_type.shape.dim]) for v in items]
+    c = dict(schema_version=1, task='detection', image_layout='NCHW', inputs=sig(inputs), outputs=sig(outputs),
+             preprocessing=dict(location='outside_graph', color='RGB', scale=1/255, normalization=None,
+                                resize=dict(mode='stretch', size=[size, size], interpolation='bicubic', antialias=True)),
+             output_semantics=dict(boxes='xyxy', coordinate_space='input_image_pixels', labels='zero_based_class_id', scores='confidence'),
+             mask_policy=None, nms='inside_graph')
+    metadata = {'dataset_type': 'detection', 'preprocessing': {}, 'idx_to_class': {'0': 'spot'}, 'cureco_contract': c}
+    for k, v in metadata.items():
+        m = model.metadata_props.add(); m.key = k; m.value = json.dumps(v)
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
+    return path
+
+
+def test_tiled_detection_finds_small_objects(engine, tmp_path):
+    engine.load_model(str(write_sliced_detector(tmp_path/'spot.onnx')))
+    image = np.zeros((64, 64, 3), np.uint8)
+    image[41, 21] = 255  # one bright pixel; lost when 64x64 is shrunk to 8x8
+    assert engine.inference(image) == []
+    found = engine.inference(image, tiling={'overlap': 0})
+    assert len(found) == 1
+    assert found[0]['label'] == 'spot'
+    x1, y1, x2, y2 = found[0]['box']
+    assert x1 <= 21 < x2 and y1 <= 41 < y2 and x2 - x1 == 8 and y2 - y1 == 8
+    # Overlapping windows see the same spot several times; merging keeps one box.
+    merged = engine.inference(image, tiling={'tile_width': 8, 'tile_height': 8, 'overlap': 0.5},
+                              merge={'threshold': 0.2})
+    assert len(merged) == 1
+    unmerged = engine.inference(image, tiling={'overlap': 0.5}, merge={'metric': 'iou', 'threshold': 1.0})
+    assert len(unmerged) > 1
+    assert engine.inference(image, tiling={'overlap': 0.5}, merge={'metric': 'iou', 'threshold': 1.0},
+                            max_detections=1) == unmerged[:1]
+
+
+def test_tiling_window_layout(engine, tmp_path):
+    engine.load_model(str(write_sliced_detector(tmp_path/'spot.onnx', threshold=-1)))
+    image = np.zeros((20, 30, 3), np.uint8)
+    boxes = engine.inference(image, confidence_threshold=0, tiling={'overlap': 0, 'include_full_image': False},
+                             merge={'metric': 'iou', 'threshold': 1.0})
+    starts = sorted((b['box'][0], b['box'][1]) for b in boxes)
+    # Last window is aligned to the far edge: x 0,8,16,22 and y 0,8,12.
+    assert starts == sorted((x, y) for x in (0, 8, 16, 22) for y in (0, 8, 12))
+    assert all(b['box'][2] - b['box'][0] == 8 and b['box'][3] - b['box'][1] == 8 for b in boxes)
+    # An image no larger than one window is processed once.
+    assert len(engine.inference(np.zeros((6, 5, 3), np.uint8), confidence_threshold=0, tiling=True)) == 1
+
+
+@pytest.mark.parametrize('options', [
+    {'tiling': {'overlap': 0.95}}, {'tiling': {'tile_width': 0}}, {'tiling': {'unknown': 1}},
+    {'merge': {'metric': 'area'}}, {'merge': {'threshold': 0}}, {'max_detections': -1}, {'unknown': 1}])
+def test_invalid_run_options(tmp_path, options):
+    import ctypes as ct
+    with NativeInference() as native:
+        native.load_model(write_sliced_detector(tmp_path/'spot.onnx'))
+        pixels = (ct.c_uint8 * 48)()
+        result = ct.c_void_p(1)
+        code = native._lib.ci_run_with_options(native._handle, pixels, 48, 4, 4, 12, 0, None, 0,
+                                               json.dumps(options).encode(), ct.byref(result))
+        assert code != 0 and not result.value
+
+
+def test_nonfinite_detection_score_is_reported(tmp_path):
+    path = write_model(tmp_path/'det.onnx', 'detection')
+    data = path.read_bytes()
+    marker = np.array([0.9, 0.1], np.float32).tobytes()
+    path.write_bytes(data.replace(marker, np.array([np.nan, 0.1], np.float32).tobytes(), 1))
+    with NativeInference() as native:
+        native.load_model(path)
+        with pytest.raises(RuntimeError, match='Non-finite score'):
+            native.inference(Image.new('RGB', (24, 16)))
+
+
+def test_contract_tiling_extension_sets_default_window(engine, tmp_path):
+    def mutate(c, m):
+        c['extensions'] = {'tiling': {'tile_width': 12, 'tile_height': 8}}
+    engine.load_model(str(write_model(tmp_path/'seg.onnx', 'segmentation', mutate=mutate)))
+    result = engine.inference(np.zeros((16, 24, 3), np.uint8), tiling={'overlap': 0})
+    assert result['tiles'] == 4
+    def broken(c, m):
+        c['extensions'] = {'tiling': {'tile_width': 0, 'tile_height': 8}}
+    with pytest.raises(RuntimeError, match='tiling extension'):
+        engine.load_model(str(write_model(tmp_path/'bad.onnx', 'segmentation', mutate=broken)))
+
+
+def test_tiling_rejected_for_classification(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'cls.onnx')))
+    with pytest.raises(RuntimeError, match='Tiling'):
+        engine.inference(Image.new('RGB', (24, 16)), tiling=True)
+
+
+def test_segmentation_confidence_and_tiling(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'seg.onnx', 'segmentation')))
+    rng = np.random.default_rng(7)
+    image = rng.integers(0, 256, (40, 60, 3), dtype=np.uint8)
+    plain = engine.inference(image)
+    assert plain['confidence'].shape == plain['mask'].shape and plain['confidence'].dtype == np.float32
+    assert ((plain['confidence'] > 1/3 - 1e-6) & (plain['confidence'] <= 1)).all()
+    flat = np.zeros((40, 60, 3), np.uint8); flat[..., 2] = 200
+    tiled = engine.inference(flat, tiling={'tile_width': 24, 'tile_height': 16, 'overlap': 0.25})
+    assert tiled['tiles'] > 1
+    assert (tiled['mask'] == 2).all()
+    expected = np.exp(200/255) / (np.exp(200/255) + 2)
+    np.testing.assert_allclose(tiled['confidence'], expected, atol=1e-5)
+    # Windows of exactly the model size and no overlap reproduce per-window inference.
+    exact = engine.inference(image[:16, :24], tiling={'tile_width': 12, 'tile_height': 8, 'overlap': 0})
+    quarter = engine.inference(image[:8, :12])
+    np.testing.assert_array_equal(exact['mask'][:8, :12], quarter['mask'])
+    np.testing.assert_allclose(exact['confidence'][:8, :12], quarter['confidence'], atol=1e-6)
+
+
 if __name__ == '__main__':
     import sys
     directory = Path(sys.argv[1]); directory.mkdir(parents=True, exist_ok=True)

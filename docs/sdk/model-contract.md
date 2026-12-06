@@ -22,6 +22,8 @@ NMS=inside_graphなら再適用せず、not_appliedならSDK内NMSを使用し�
 セグメンテーションはクラス軸argmax後に元画像へ最近傍リサイズします。
 mask_policyを指定する場合background_modeはimplicit/explicit、ignore_indexは255です。
 
+任意のextensions.tilingに{"tile_width": 幅, "tile_height": 高さ}（元画像ピクセル）を書くと、
+タイル推論で窓の大きさを省略したときの既定値になります。学習時に同じ大きさで切り出したモデルに使います。
 ## 判定根拠マップ（任意の拡張）
 
 分類モデルは、ロジットに加えてクラスごとの判定根拠マップ（Grad-CAMなど）を出力できます。

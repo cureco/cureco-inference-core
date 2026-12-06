@@ -81,6 +81,12 @@ class NativeInference:
         lib.ci_result_json.restype = ct.c_char_p
         lib.ci_result_mask.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
         lib.ci_result_mask.restype = ct.POINTER(ct.c_int32)
+        lib.ci_run_with_options.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_int32, ct.c_int32,
+                                            ct.c_size_t, ct.c_int32, ct.c_void_p, ct.c_size_t, ct.c_char_p,
+                                            ct.POINTER(ct.c_void_p)]
+        lib.ci_run_with_options.restype = ct.c_int
+        lib.ci_result_confidence.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
+        lib.ci_result_confidence.restype = ct.POINTER(ct.c_float)
         # Optional since 0.3: older native libraries simply return no activation map.
         self._has_activation_map = hasattr(lib, 'ci_result_activation_map')
         if self._has_activation_map:
@@ -143,11 +149,22 @@ class NativeInference:
     def model_type(self):
         return self.model_info['task']
 
-    def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB') -> InferenceResult:
-        with self._lock:
-            return self._inference(image, params, confidence_threshold=confidence_threshold, color=color)
+    def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
+                  tiling=None, merge=None, max_detections=None) -> InferenceResult:
+        """Run one image.
 
-    def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB'):
+        tiling: None, True (model input size windows) or a dict with tile_width, tile_height,
+        overlap and include_full_image. Splits a large image into overlapping windows so small
+        objects keep their resolution; detections are merged, segmentation probabilities averaged.
+        merge: dict with metric ("ios" or "iou") and threshold for merging tiled detections.
+        max_detections: keep at most this many detections, highest confidence first.
+        """
+        with self._lock:
+            return self._inference(image, params, confidence_threshold=confidence_threshold, color=color,
+                                   tiling=tiling, merge=merge, max_detections=max_detections)
+
+    def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
+                   tiling=None, merge=None, max_detections=None):
         if isinstance(image, Image.Image):
             array = np.asarray(image.convert('RGB'))
             color = 'RGB'
@@ -174,10 +191,20 @@ class NativeInference:
             if not self._handle:
                 raise RuntimeError('Model is not loaded')
             result = ct.c_void_p()
-            self._check(self._lib.ci_run(self._handle, array.ctypes.data, array.nbytes,
-                                       array.shape[1], array.shape[0], array.strides[0],
-                                       {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color],
-                                       values.ctypes.data, values.size, confidence_threshold, ct.byref(result)))
+            frame = (self._handle, array.ctypes.data, array.nbytes, array.shape[1], array.shape[0],
+                     array.strides[0], {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color], values.ctypes.data, values.size)
+            if tiling is None and merge is None and max_detections is None:
+                self._check(self._lib.ci_run(*frame, confidence_threshold, ct.byref(result)))
+            else:
+                options = {'confidence_threshold': confidence_threshold}
+                if tiling is not None and tiling is not False:
+                    options['tiling'] = {} if tiling is True else dict(tiling)
+                if merge is not None:
+                    options['merge'] = dict(merge)
+                if max_detections is not None:
+                    options['max_detections'] = max_detections
+                self._check(self._lib.ci_run_with_options(*frame, json.dumps(options).encode('utf-8'),
+                                                          ct.byref(result)))
             try:
                 data = json.loads(self._lib.ci_result_json(result))
                 if data['task'] == 'classification':
@@ -193,6 +220,8 @@ class NativeInference:
                 count = ct.c_size_t()
                 ptr = self._lib.ci_result_mask(result, ct.byref(count))
                 data['mask'] = np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(data['height'], data['width'])
+                ptr = self._lib.ci_result_confidence(result, ct.byref(count))
+                data['confidence'] = np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(data['height'], data['width'])
                 return data
             finally:
                 self._lib.ci_result_destroy(result)

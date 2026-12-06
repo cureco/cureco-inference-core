@@ -24,5 +24,13 @@ class Engine {
             throw std::runtime_error(ci_last_error());
         return Result(result, ci_result_destroy);
     }
+    Result infer_with_options(const uint8_t *pixels, size_t bytes, int width, int height, size_t stride,
+                              int format, const float *params, size_t count, const std::string &options) {
+        ci_result *result = nullptr;
+        if (ci_run_with_options(handle_.get(), pixels, bytes, width, height, stride, format, params, count,
+                                options.c_str(), &result))
+            throw std::runtime_error(ci_last_error());
+        return Result(result, ci_result_destroy);
+    }
 };
 } // namespace cureco
