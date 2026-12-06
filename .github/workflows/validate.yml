@@ -26,9 +26,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install pytest onnx numpy Pillow
+          python .github/scripts/fetch_onnxruntime.py --package Microsoft.ML.OnnxRuntime --version 1.22.1 --rid win-x64 --output deps/onnxruntime-win-x64-1.22.1
           New-Item -ItemType Directory -Force deps/json/nlohmann | Out-Null
-          Invoke-WebRequest https://github.com/microsoft/onnxruntime/releases/download/v1.22.1/onnxruntime-win-x64-1.22.1.zip -OutFile deps/ort.zip
-          Expand-Archive deps/ort.zip deps
           Invoke-WebRequest https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp -OutFile deps/json/nlohmann/json.hpp
           Invoke-WebRequest https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT -OutFile deps/json-LICENSE.MIT
       - name: Build and package native SDK
