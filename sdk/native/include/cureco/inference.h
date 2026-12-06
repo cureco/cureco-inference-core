@@ -42,6 +42,10 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
 CI_API const char *ci_result_json(const ci_result *result);
 /* Segmentation mask is int32, row-major, in original image coordinates; otherwise null. */
 CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
+/* Classification activation map of the top class, float32 row-major, 0..1 (1 = strongest), when the
+ * model declares the class_activation_map contract extension; otherwise null. The grid covers the
+ * whole input image. Owned by the result. */
+CI_API const float *ci_result_activation_map(const ci_result *result, int32_t *width, int32_t *height);
 CI_API void ci_result_destroy(ci_result *result);
 #ifdef __cplusplus
 }

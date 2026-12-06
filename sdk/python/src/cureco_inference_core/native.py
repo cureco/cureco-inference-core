@@ -81,6 +81,11 @@ class NativeInference:
         lib.ci_result_json.restype = ct.c_char_p
         lib.ci_result_mask.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
         lib.ci_result_mask.restype = ct.POINTER(ct.c_int32)
+        # Optional since 0.3: older native libraries simply return no activation map.
+        self._has_activation_map = hasattr(lib, 'ci_result_activation_map')
+        if self._has_activation_map:
+            lib.ci_result_activation_map.argtypes = [ct.c_void_p, ct.POINTER(ct.c_int32), ct.POINTER(ct.c_int32)]
+            lib.ci_result_activation_map.restype = ct.POINTER(ct.c_float)
         lib.ci_result_destroy.argtypes = [ct.c_void_p]
         lib.ci_result_destroy.restype = None
         try:
@@ -177,8 +182,12 @@ class NativeInference:
                 data = json.loads(self._lib.ci_result_json(result))
                 if data['task'] == 'classification':
                     # Python exposes task-specific owned result objects.
-                    return [{'class_id': item['class_id'], 'label': item['label'],
-                             'confidence': item['confidence']} for item in data['results']]
+                    items = [{'class_id': item['class_id'], 'label': item['label'],
+                              'confidence': item['confidence']} for item in data['results']]
+                    activation = self._activation_map(result) if 'activation_map' in data else None
+                    if activation is not None and items:
+                        items[0]['activation_map'] = activation
+                    return items
                 if data['task'] == 'detection':
                     return data['detections']
                 count = ct.c_size_t()
@@ -187,6 +196,16 @@ class NativeInference:
                 return data
             finally:
                 self._lib.ci_result_destroy(result)
+
+    def _activation_map(self, result):
+        """Top-class activation map as an owned float32 array (height, width), values 0..1."""
+        if not self._has_activation_map:
+            return None
+        width, height = ct.c_int32(), ct.c_int32()
+        ptr = self._lib.ci_result_activation_map(result, ct.byref(width), ct.byref(height))
+        if not ptr or width.value <= 0 or height.value <= 0:
+            return None
+        return np.ctypeslib.as_array(ptr, shape=(height.value * width.value,)).copy().reshape(height.value, width.value)
 
     def close(self):
         with self._lock:

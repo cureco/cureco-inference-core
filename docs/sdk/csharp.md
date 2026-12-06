@@ -30,6 +30,7 @@ int[]? mask = result.Mask;
 
 PixelFormatでRGB/BGR/Grayを指定できます。ストライドはバイト単位です。
 Dataは所有されたJSON、Maskは入力画像解像度のint32配列です。エンジン破棄後も結果は有効です。
+判定根拠マップを持つ分類モデルでは、ActivationMap（行優先のfloat配列、0〜1）とActivationMapWidth・ActivationMapHeightが入ります。持たないモデルではnullです。
 補助入力はparametersで渡します。同一エンジンの推論・破棄は直列化されます。
 [簡易アプリ](../inference-app/README.md)が画像デコード・可視化・APIの応用例です。
 SDK自体はGUIやHTTPに依存しません。
