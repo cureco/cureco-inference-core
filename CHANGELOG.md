@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Execution providers are selected automatically by default: the first available
   NPU or GPU (QNN, Vitis AI, OpenVINO, CUDA, DirectML, Core ML, MIGraphX) with CPU for
