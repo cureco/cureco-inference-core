@@ -32,6 +32,7 @@ PixelFormatでRGB/BGR/Grayを指定できます。ストライドはバイト単
 Dataは所有されたJSON、Maskは入力画像解像度のint32配列です。エンジン破棄後も結果は有効です。
 タイル推論などはInferWithOptions(image, width, height, stride, optionsJson)で指定します。
 領域分割ではConfidenceに画素ごとの信頼度（float）が入ります。
+判定根拠マップを持つ分類モデルでは、ActivationMap（行優先のfloat配列、0〜1）とActivationMapWidth・ActivationMapHeightが入ります。持たないモデルではnullです。
 補助入力はparametersで渡します。同一エンジンの推論・破棄は直列化されます。
 [簡易アプリ](../inference-app/README.md)が画像デコード・可視化・APIの応用例です。
 SDK自体はGUIやHTTPに依存しません。

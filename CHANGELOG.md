@@ -20,6 +20,9 @@
   Python `tiling=`/`merge=`/`max_detections=`, C# `InferWithOptions`).
 - Per-pixel segmentation confidence (`ci_result_confidence`, Python `confidence`, C# `Confidence`).
 - ABI stays v1; only functions were added.
+- Optional classification activation maps: models that declare the `class_activation_map`
+  contract extension return the top-class map (0..1) through `ci_result_activation_map`,
+  Python `activation_map` and C# `InferenceResult.ActivationMap`. ABI v1 is unchanged (function added).
 
 ## 0.2.0
 

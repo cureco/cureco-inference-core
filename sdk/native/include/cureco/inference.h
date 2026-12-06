@@ -61,6 +61,10 @@ CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
 /* Segmentation per-pixel confidence of the mask class, float32 in [0,1], same layout as the mask;
  * otherwise null. */
 CI_API const float *ci_result_confidence(const ci_result *result, size_t *count);
+/* Classification activation map of the top class, float32 row-major, 0..1 (1 = strongest), when the
+ * model declares the class_activation_map contract extension; otherwise null. The grid covers the
+ * whole input image. Owned by the result. */
+CI_API const float *ci_result_activation_map(const ci_result *result, int32_t *width, int32_t *height);
 CI_API void ci_result_destroy(ci_result *result);
 #ifdef __cplusplus
 }

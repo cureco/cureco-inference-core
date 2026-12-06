@@ -49,6 +49,15 @@ max_detectionsを指定すると信頼度の高い順に件数を絞ります。
 
 領域分割の結果にはconfidence（numpy.float32、maskと同じ形）が入り、各画素のmaskクラスの確率です。
 
+判定根拠マップを持つ分類モデルでは、先頭の結果にactivation_map（numpy.float32、形は(h, w)、0〜1で1が最も強い）が入ります。
+格子は入力画像全体を覆うので、画像サイズへ拡大して重ねます。持たないモデルではキーがありません。
+
+```python
+heat = result[0].get("activation_map")
+if heat is not None:
+    overlay = Image.fromarray((heat * 255).astype("uint8")).resize(image.size, Image.BILINEAR)
+```
+
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
 コンテキストマネージャーまたはclose()で解放します。同一エンジンの処理は直列化されます。

@@ -33,6 +33,8 @@ struct ci_result {
     std::string text;
     std::vector<int32_t> mask;
     std::vector<float> confidence;
+    std::vector<float> activation;
+    int32_t activation_width = 0, activation_height = 0;
 };
 struct ci_engine {
     std::unique_ptr<Ort::Session> session;
@@ -40,6 +42,7 @@ struct ci_engine {
     std::string task, info, provider_selection;
     std::vector<std::string> providers, provider_failures;
     std::vector<std::string> inputs, outputs;
+    std::string activation_output;
     std::vector<int64_t> image_shape;
     int64_t param_dim = 0;
     bool has_params = false;
@@ -350,8 +353,27 @@ static void load(ci_engine &e, const char *path, const char *options) {
         auto nms = e.contract.value("nms", std::string());
         require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
     } else {
-        require(e.outputs == std::vector<std::string>{"output"} && outs[0]["dtype"] == "float",
-                "Unsupported output");
+        // Optional declared extension: per-class activation maps [B,C,h,w] next to classification logits.
+        // An output is never interpreted unless the contract declares it.
+        auto extensions = e.contract.is_null() ? json::object() : e.contract.value("extensions", json::object());
+        require(extensions.is_object(), "Invalid contract extensions");
+        std::vector<std::string> expected{"output"};
+        if (e.task == "classification" && extensions.contains("class_activation_map")) {
+            auto cam = extensions["class_activation_map"];
+            require(cam.is_object() && cam.value("output", json()).is_string() &&
+                        cam.value("layout", std::string()) == "NCHW" && cam.value("class_axis", json()) == 1 &&
+                        cam.value("values", std::string()) == "non_negative_unnormalized",
+                    "Unsupported class activation map");
+            e.activation_output = cam["output"].get<std::string>();
+            require(!e.activation_output.empty() && e.activation_output != "output",
+                    "Invalid class activation map output");
+            expected.push_back(e.activation_output);
+        }
+        require(e.outputs == expected && outs[0]["dtype"] == "float", "Unsupported output");
+        if (!e.activation_output.empty()) {
+            auto shape = e.session->GetOutputTypeInfo(1).GetTensorTypeAndShapeInfo().GetShape();
+            require(outs[1]["dtype"] == "float" && shape.size() == 4, "Unsupported class activation map shape");
+        }
         require(e.contract.is_null() || semantics == json({{"output", "logits"}, {"class_axis", 1}}),
                 "Expected class logits");
         auto shape = e.session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
@@ -462,6 +484,29 @@ static std::vector<float> preprocess(ci_engine &e, const uint8_t *src, int w, in
 }
 static std::string label(ci_engine &e, int64_t id) {
     return e.classes.value(std::to_string(id), std::string("unknown"));
+}
+// Activation map of one class, scaled by its own maximum to 0..1. Covers the whole input image
+// (stretch resize), so callers can draw it over the original image at any resolution.
+static json activation_map(ci_result &result, const Ort::Value &value, int64_t id, int64_t classes) {
+    auto shape = value.GetTensorTypeAndShapeInfo().GetShape();
+    require(shape.size() == 4 && shape[0] == 1 && shape[1] == classes && shape[2] > 0 && shape[3] > 0 &&
+                shape[2] <= 32768 && shape[3] <= 32768,
+            "Invalid class activation map shape");
+    size_t plane = product(static_cast<size_t>(shape[2]), static_cast<size_t>(shape[3]));
+    auto source = value.GetTensorData<float>() + static_cast<size_t>(id) * plane;
+    result.activation.assign(plane, 0.0f);
+    float peak = 0;
+    for (size_t i = 0; i < plane; ++i) {
+        require(std::isfinite(source[i]), "Non-finite class activation map");
+        result.activation[i] = std::max(source[i], 0.0f);
+        peak = std::max(peak, result.activation[i]);
+    }
+    if (peak > 0)
+        for (auto &v : result.activation)
+            v /= peak;
+    result.activation_width = static_cast<int32_t>(shape[3]);
+    result.activation_height = static_cast<int32_t>(shape[2]);
+    return {{"class_id", id}, {"width", shape[3]}, {"height", shape[2]}};
 }
 struct Tiling {
     bool enabled = false;
@@ -689,6 +734,8 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
             auto id = static_cast<int64_t>(i);
             data["results"].push_back({{"class_id", id}, {"label", label(e, id)}, {"confidence", probs[i] / sum}});
         }
+        if (!e.activation_output.empty())
+            data["activation_map"] = activation_map(*result, output[1], best - p, static_cast<int64_t>(n));
     } else if (e.task == "detection") {
         std::vector<Detection> found;
         for (auto &r : regions) {
@@ -906,5 +953,13 @@ const float *ci_result_confidence(const ci_result *r, size_t *count) {
     if (count)
         *count = r ? r->confidence.size() : 0;
     return r && !r->confidence.empty() ? r->confidence.data() : nullptr;
+}
+const float *ci_result_activation_map(const ci_result *r, int32_t *width, int32_t *height) {
+    bool present = r && !r->activation.empty();
+    if (width)
+        *width = present ? r->activation_width : 0;
+    if (height)
+        *height = present ? r->activation_height : 0;
+    return present ? r->activation.data() : nullptr;
 }
 void ci_result_destroy(ci_result *r) { delete r; }

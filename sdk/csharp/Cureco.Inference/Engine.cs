@@ -22,6 +22,7 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_json(ResultHandle handle);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_confidence(ResultHandle handle, out nuint count);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_mask(ResultHandle handle, out nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_activation_map(ResultHandle handle, out int width, out int height);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern void ci_result_destroy(IntPtr handle);
     internal static void Check(int status) { if (status != 0) throw new InvalidOperationException(Marshal.PtrToStringUTF8(ci_last_error())); }
 }
@@ -40,6 +41,10 @@ public sealed record InferenceResult(JsonElement Data, int[]? Mask)
 {
     /// <summary>Segmentation per-pixel confidence of the mask class; null for other tasks.</summary>
     public float[]? Confidence { get; init; }
+    /// <summary>Top-class activation map, row-major, 0..1 (1 = strongest), over the whole input image; null when the model has none.</summary>
+    public float[]? ActivationMap { get; init; }
+    public int ActivationMapWidth { get; init; }
+    public int ActivationMapHeight { get; init; }
 }
 public sealed class Engine : IDisposable
 {
@@ -88,7 +93,20 @@ public sealed class Engine : IDisposable
         ptr = Native.ci_result_confidence(result, out count);
         float[]? confidence = null;
         if (count > 0) { confidence = new float[checked((int)count)]; Marshal.Copy(ptr, confidence, 0, confidence.Length); }
-        return new InferenceResult(data, mask) { Confidence = confidence };
+        float[]? activation = null;
+        var activationPtr = Native.ci_result_activation_map(result, out var activationWidth, out var activationHeight);
+        if (activationPtr != IntPtr.Zero && activationWidth > 0 && activationHeight > 0)
+        {
+            activation = new float[checked(activationWidth * activationHeight)];
+            Marshal.Copy(activationPtr, activation, 0, activation.Length);
+        }
+        return new InferenceResult(data, mask)
+        {
+            Confidence = confidence,
+            ActivationMap = activation,
+            ActivationMapWidth = activation is null ? 0 : activationWidth,
+            ActivationMapHeight = activation is null ? 0 : activationHeight,
+        };
         }
     }
     public void Dispose() { lock (gate) handle.Dispose(); }
