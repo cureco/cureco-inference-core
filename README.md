@@ -13,7 +13,15 @@ ONNXモデルを組み込むための推論SDKと、実行形式でも使えるC
 配布物は[GitHub Releases](https://github.com/cureco/cureco-inference-core/releases)から取得してください。
 アプリZIPは署名なしです。Windowsの発行元確認・警告については[利用手順](docs/inference-app/README.md)を確認してください。
 wheel・NuGetもRelease添付ファイルから取得します。PyPI/NuGet.orgで同じバージョンが公開されているとは限りません。
-初期検証対象はWindows x64 / CPUです。他のOS・アクセラレータは対象環境で検証後に対応を明示します。
+対応環境はWindows x64とLinux x64（glibc 2.28以降）です。既定でGPU/NPUを自動選択し、使えなければCPUで動きます。
+
+| 配布物 | 同梱ランタイム | 自動選択されるアクセラレータ |
+| --- | --- | --- |
+| Windows x64（wheel・NuGet・Native SDK） | ONNX Runtime DirectML版 | DirectX 12対応GPU（DirectML） |
+| Linux x64 wheel cureco-inference-core | ONNX Runtime CPU版 | なし（CPU） |
+| Linux x64 wheel cureco-inference-core-gpu | ONNX Runtime CUDA版 | NVIDIA GPU（CUDA 13・cuDNN 9） |
+
+詳細は[実行プロバイダ](docs/sdk/providers.md)を参照してください。
 
 ## 構成
 

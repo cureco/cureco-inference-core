@@ -10,6 +10,8 @@
 #include <onnxruntime_cxx_api.h>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 using json = nlohmann::json;
 static thread_local std::string last_error;
@@ -32,7 +34,8 @@ struct ci_result {
 struct ci_engine {
     std::unique_ptr<Ort::Session> session;
     json metadata, contract, classes;
-    std::string task, info;
+    std::string task, info, provider_selection;
+    std::vector<std::string> providers, provider_failures;
     std::vector<std::string> inputs, outputs;
     std::vector<int64_t> image_shape;
     int64_t param_dim = 0;
@@ -68,18 +71,58 @@ static json signature(Ort::Session &s, bool input) {
     }
     return items;
 }
-static void load(ci_engine &e, const char *path, const char *options) {
-    auto config = json::parse(options ? options : "{}");
-    auto providers = config.value("providers", std::vector<std::string>{"CPUExecutionProvider"});
-    require(!providers.empty(), "At least one execution provider is required");
-    auto available = Ort::GetAvailableProviders();
+// Accelerated providers tried by "auto", most specific first. TensorRT is left
+// out because building its engines can take minutes; request it explicitly.
+static const std::vector<std::string> &auto_order() {
+    static const std::vector<std::string> order{
+        "QNNExecutionProvider",    "VitisAIExecutionProvider", "OpenVINOExecutionProvider",
+        "CUDAExecutionProvider",   "DmlExecutionProvider",     "CoreMLExecutionProvider",
+        "MIGraphXExecutionProvider"};
+    return order;
+}
+// Providers appended through the generic ONNX Runtime registration API.
+static bool generic_provider(const std::string &provider) {
+    static const std::vector<std::string> names{
+        "OpenVINOExecutionProvider", "QNNExecutionProvider",  "VitisAIExecutionProvider",
+        "CoreMLExecutionProvider",   "XnnpackExecutionProvider", "WebGpuExecutionProvider"};
+    return std::find(names.begin(), names.end(), provider) != names.end();
+}
+// DirectML is appended through its provider API, looked up at run time so the
+// SDK builds against any ONNX Runtime package without DirectML headers.
+static void append_directml(Ort::SessionOptions &opts, int device_id) {
+    struct DmlApi {
+        OrtStatus *(ORT_API_CALL *append)(OrtSessionOptions *, int);
+    };
+    const void *api = nullptr;
+    Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi("DML", ORT_API_VERSION, &api));
+    require(api != nullptr, "DirectML provider API is unavailable");
+    Ort::ThrowOnError(static_cast<const DmlApi *>(api)->append(opts, device_id));
+}
+static std::unordered_map<std::string, std::string> provider_options(const json &config,
+                                                                     const std::string &provider) {
+    std::unordered_map<std::string, std::string> values;
+    auto all = config.value("provider_options", json::object());
+    require(all.is_object(), "provider_options must be an object");
+    auto own = all.value(provider, json::object());
+    require(own.is_object(), "provider_options entries must be objects");
+    for (auto &[key, value] : own.items())
+        values[key] = value.is_string() ? value.get<std::string>() : value.dump();
+    if (provider == "QNNExecutionProvider" && !values.count("backend_path"))
+#if defined(_WIN32)
+        values["backend_path"] = "QnnHtp.dll";
+#else
+        values["backend_path"] = "libQnnHtp.so";
+#endif
+    return values;
+}
+static std::unique_ptr<Ort::Session> open_session(const json &config, const char *path,
+                                                  const std::vector<std::string> &providers, bool allow_cpu) {
+    environment(); // Providers log while being appended, so the environment must exist first.
     Ort::SessionOptions opts;
-    bool allow_cpu = config.value("allow_cpu_fallback", true);
     if (!allow_cpu)
         opts.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    std::string cache = config.value("engine_cache_path", std::string());
     for (auto &provider : providers) {
-        require(std::find(available.begin(), available.end(), provider) != available.end(),
-                "Unavailable provider: " + provider);
         if (provider == "CPUExecutionProvider")
             require(allow_cpu, "CPU provider conflicts with disabled fallback");
         else if (provider == "CUDAExecutionProvider") {
@@ -95,14 +138,74 @@ static void load(ci_engine &e, const char *path, const char *options) {
             trt.trt_max_partition_iterations = 1000;
             trt.trt_min_subgraph_size = 1;
             trt.trt_fp16_enable = config.value("fp16", false);
-            std::string cache = config.value("engine_cache_path", std::string());
             trt.trt_engine_cache_enable = !cache.empty();
             trt.trt_engine_cache_path = cache.c_str();
             opts.AppendExecutionProvider_TensorRT(trt);
-        } else
+        } else if (provider == "DmlExecutionProvider") {
+            // DirectML does not support memory patterns or parallel execution.
+            opts.DisableMemPattern();
+            opts.SetExecutionMode(ORT_SEQUENTIAL);
+            append_directml(opts, config.value("device_id", 0));
+        } else if (generic_provider(provider))
+            opts.AppendExecutionProvider(provider, provider_options(config, provider));
+        else
             throw std::runtime_error("Provider not yet supported by native SDK: " + provider);
     }
-    e.session = std::make_unique<Ort::Session>(environment(), std::filesystem::u8path(path).c_str(), opts);
+    return std::make_unique<Ort::Session>(environment(), std::filesystem::u8path(path).c_str(), opts);
+}
+static void load(ci_engine &e, const char *path, const char *options) {
+    auto config = json::parse(options ? options : "{}");
+    require(config.is_object(), "Options must be a JSON object");
+    auto available = Ort::GetAvailableProviders();
+    bool allow_cpu = config.value("allow_cpu_fallback", true);
+    json requested = config.value("providers", json("auto"));
+    std::vector<std::vector<std::string>> attempts;
+    std::string selection;
+    std::vector<std::string> failures;
+    if (requested.is_string()) {
+        require(requested == "auto", "providers must be \"auto\" or a list of provider names");
+        selection = "auto";
+        // One accelerator at a time with CPU for unsupported nodes, then CPU alone.
+        for (auto &provider : auto_order())
+            if (std::find(available.begin(), available.end(), provider) != available.end())
+                attempts.push_back(allow_cpu ? std::vector<std::string>{provider, "CPUExecutionProvider"}
+                                             : std::vector<std::string>{provider});
+        if (allow_cpu)
+            attempts.push_back({"CPUExecutionProvider"});
+        require(!attempts.empty(), "No accelerated provider is available and CPU fallback is disabled");
+    } else {
+        require(requested.is_array() && !requested.empty(), "At least one execution provider is required");
+        selection = "explicit";
+        std::vector<std::string> list;
+        for (auto &item : requested) {
+            require(item.is_string(), "Provider names must be strings");
+            auto provider = item.get<std::string>();
+            require(std::find(available.begin(), available.end(), provider) != available.end(),
+                    "Unavailable provider: " + provider);
+            list.push_back(provider);
+        }
+        attempts.push_back(list);
+    }
+    for (auto &providers : attempts) {
+        try {
+            e.session = open_session(config, path, providers, allow_cpu);
+            e.providers = providers;
+            break;
+        } catch (const std::exception &ex) {
+            // Explicit requests fail loudly; auto moves on to the next device.
+            if (selection == "explicit")
+                throw;
+            failures.push_back(providers.front() + ": " + ex.what());
+        }
+    }
+    if (!e.session) {
+        std::string message = "No execution provider could load the model";
+        for (auto &f : failures)
+            message += "; " + f;
+        throw std::runtime_error(message);
+    }
+    e.provider_selection = selection;
+    e.provider_failures = failures;
     Ort::AllocatorWithDefaultOptions allocator;
     auto meta = e.session->GetModelMetadata();
     e.metadata = json::object();
@@ -232,7 +335,10 @@ static void load(ci_engine &e, const char *path, const char *options) {
                    {"contract", e.contract},
                    {"classes", e.classes},
                    {"parameter_names", e.metadata.value("parameter_names", json::array())},
-                   {"configured_providers", providers},
+                   {"configured_providers", e.providers},
+                   {"providers", e.providers},
+                   {"provider_selection", e.provider_selection},
+                   {"provider_failures", e.provider_failures},
                    {"allow_cpu_fallback", allow_cpu},
                    {"onnxruntime_version", Ort::GetVersionString()}})
                  .dump();

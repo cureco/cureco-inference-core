@@ -1,6 +1,6 @@
 # Python
 
-Python 3.10以降・Windows x64。PyPIからインストールできます。
+Python 3.10以降・Windows x64 / Linux x64（glibc 2.28以降）。PyPIからインストールできます。
 ネイティブランタイムはパッケージに含まれます。
 
 ```sh
@@ -28,3 +28,22 @@ NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
 コンテキストマネージャーまたはclose()で解放します。同一エンジンの処理は直列化されます。
 CURECO_NATIVE_LIBRARYまたはlibrary_pathはカスタムビルド用の明示的な上書きであり、通常不要です。
 ライブラリ不足時に別の推論実装へフォールバックすることはありません。
+
+load_modelは既定でGPU/NPUを自動選択します（providers="auto"）。
+実際に使われた実行プロバイダはget_current_providers()で確認できます。
+特定のプロバイダに固定する場合はリストを渡します。
+
+```python
+engine.load_model("model.onnx")                                # 自動選択
+engine.load_model("model.onnx", ["CPUExecutionProvider"])      # CPUに固定
+engine.load_model("model.onnx", ["CUDAExecutionProvider", "CPUExecutionProvider"], device_id=1)
+```
+
+Linux x64のCUDA版はcureco-inference-core-gpuです。両方を同じ環境に入れないでください。
+
+```sh
+python -m pip install "cureco-inference-core-gpu[cuda]"   # CUDA/cuDNNもpipで導入
+python -m pip install cureco-inference-core-gpu           # CUDA/cuDNNが導入済みの環境
+```
+
+詳細は[実行プロバイダ](providers.md)を参照してください。

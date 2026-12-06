@@ -180,6 +180,27 @@ def test_native_errors_and_failed_reload(tmp_path):
                 native.inference(Image.new('RGB', (2,2)), confidence_threshold=threshold)
 
 
+def test_automatic_provider_selection(tmp_path):
+    path = write_model(tmp_path/'auto.onnx')
+    with NativeInference() as native:
+        native.load_model(path)
+        info = native.model_info
+        assert info['provider_selection'] == 'auto'
+        providers = native.get_current_providers()
+        assert providers and providers[-1] == 'CPUExecutionProvider'
+        assert set(providers) <= set(native.get_available_providers())
+        native.load_model(path, providers='auto')
+        assert native.inference(Image.new('RGB', (2, 2), (255, 0, 0)))[0]['label'] == 'red'
+        native.load_model(path, ['CPUExecutionProvider'])
+        assert native.get_current_providers() == ['CPUExecutionProvider']
+        assert native.model_info['provider_selection'] == 'explicit'
+        with pytest.raises(RuntimeError, match='auto'):
+            native.load_model(path, providers='fastest')
+        if native.get_available_providers() == ['CPUExecutionProvider']:
+            with pytest.raises(RuntimeError, match='CPU fallback is disabled'):
+                native.load_model(path, allow_cpu_fallback=False)
+
+
 def test_named_native_parameters(tmp_path):
     with NativeInference() as native:
         native.load_model(write_model(tmp_path/'named.onnx', parameters=True))
