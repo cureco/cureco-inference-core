@@ -96,8 +96,62 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  verify-linux:
+    if: ${{ !inputs.auth_only && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download stable release wheel
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected stable version tag'; exit 1; }
+          test "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          # The CUDA wheel (cureco_inference_core_gpu) exceeds the PyPI size limit and stays on GitHub Releases.
+          gh release download "$RELEASE_TAG" --pattern 'cureco_inference_core-*-py3-none-manylinux_2_28_x86_64.whl' --pattern SHA256SUMS.txt --dir dist
+      - name: Verify checksum and package identity
+        run: |
+          python - <<'PY'
+          import email
+          import hashlib
+          import os
+          from pathlib import Path
+          import zipfile
+          wheels = list(Path('dist').glob('*.whl'))
+          assert len(wheels) == 1, 'Expected one Linux x64 wheel'
+          wheel = wheels[0]
+          checksums = dict(line.split(maxsplit=1)[::-1] for line in Path('dist/SHA256SUMS.txt').read_text().splitlines() if line.strip())
+          checksums = {name.lstrip('*'): digest for name, digest in checksums.items()}
+          assert hashlib.sha256(wheel.read_bytes()).hexdigest() == checksums[wheel.name], 'Checksum mismatch'
+          with zipfile.ZipFile(wheel) as archive:
+              metadata = email.message_from_bytes(archive.read(next(n for n in archive.namelist() if n.endswith('.dist-info/METADATA'))))
+              assert metadata['Name'] == 'cureco-inference-core'
+              assert metadata['Version'] == os.environ['RELEASE_TAG'][1:]
+              assert any(n.endswith('/_native/libcureco_inference.so') for n in archive.namelist())
+          print('Verified:', wheel.name)
+          PY
+      - name: Test the distribution
+        run: |
+          set -euo pipefail
+          python -m pip install twine pytest onnx
+          python -m twine check --strict dist/*.whl
+          python -m pip install dist/*.whl
+          python -m pytest tests/integration sdk/python/tests -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-pypi-wheel-linux
+          path: dist/*.whl
+          if-no-files-found: error
+
   publish:
-    needs: verify
+    needs: [verify, verify-linux]
     if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-latest
     environment:
@@ -108,6 +162,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: verified-pypi-wheel
+          pattern: verified-pypi-wheel*
+          merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
