@@ -19,6 +19,10 @@ PyPI receives the Windows x64 and Linux x64 (CPU) wheels. The Linux CUDA wheel
 `cureco-inference-core-gpu` exceeds the PyPI file size limit and is distributed
 only as a GitHub Release asset.
 
+Run `release.yml` with a version tag to build every package from the current
+commit and create a draft GitHub Release with the assets, `SHA256SUMS.txt` and
+`release-catalog.json`. Publishing the draft starts registry publishing.
+
 Stable GitHub Releases trigger production publishing; prereleases trigger the
 test registries. Workflows also support manual execution with a release tag.
 The `verify_only` option checks the package without uploading it. A published
