@@ -6,7 +6,9 @@ NuGet is used because one package carries the same headers and libraries for
 every platform, including the DirectML and CUDA builds.
 """
 import argparse
+import importlib.util
 import io
+import os
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -31,6 +33,18 @@ def extract(archive, prefix, target):
     return found
 
 
+def link_sonames(lib):
+    """NuGet ships libonnxruntime.so without its SONAME link; the linker needs it."""
+    spec = importlib.util.spec_from_file_location(
+        "package", Path(__file__).resolve().parents[2] / "sdk" / "native" / "package.py")
+    package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+    for source in list(lib.glob("*.so*")):
+        soname = package.elf_soname(source)
+        if soname and soname != source.name and not (lib / soname).exists():
+            os.symlink(source.name, lib / soname)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", required=True, help="e.g. Microsoft.ML.OnnxRuntime.DirectML")
@@ -47,6 +61,8 @@ def main():
         raise SystemExit("Package has no native headers")
     if not extract(ort, f"runtimes/{args.rid}/native/", args.output / "lib"):
         raise SystemExit(f"Package has no {args.rid} runtime")
+    if args.rid.startswith("linux-"):
+        link_sonames(args.output / "lib")
     for name in ("LICENSE", "ThirdPartyNotices.txt"):
         source = next((n for n in ort.namelist() if n in (name, name + ".txt")), None)
         if not source:

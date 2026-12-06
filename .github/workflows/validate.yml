@@ -4,8 +4,14 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  # Windows bundles the DirectML build (any DirectX 12 GPU, CPU otherwise).
+  # Linux bundles the CPU build, or the CUDA build for the GPU wheel.
+  ORT_DIRECTML_VERSION: 1.24.4
+  DIRECTML_VERSION: 1.15.4
+  ORT_LINUX_VERSION: 1.32.0
 jobs:
-  windows-cpu:
+  windows:
     runs-on: windows-2022
     defaults:
       run:
@@ -26,16 +32,16 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install pytest onnx numpy Pillow
-          python .github/scripts/fetch_onnxruntime.py --package Microsoft.ML.OnnxRuntime --version 1.22.1 --rid win-x64 --output deps/onnxruntime-win-x64-1.22.1
+          python .github/scripts/fetch_onnxruntime.py --package Microsoft.ML.OnnxRuntime.DirectML --version $env:ORT_DIRECTML_VERSION --directml-version $env:DIRECTML_VERSION --rid win-x64 --output deps/ort
           New-Item -ItemType Directory -Force deps/json/nlohmann | Out-Null
           Invoke-WebRequest https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp -OutFile deps/json/nlohmann/json.hpp
           Invoke-WebRequest https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT -OutFile deps/json-LICENSE.MIT
       - name: Build and package native SDK
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S sdk/native -B build/native -A x64 "-DONNXRUNTIME_ROOT=$pwd/deps/onnxruntime-win-x64-1.22.1" "-DCURECO_JSON_INCLUDE_DIR=$pwd/deps/json"
+          cmake -S sdk/native -B build/native -A x64 "-DONNXRUNTIME_ROOT=$pwd/deps/ort" "-DCURECO_JSON_INCLUDE_DIR=$pwd/deps/json"
           cmake --build build/native --config Release --parallel 2
-          python sdk/native/package.py --build-dir build/native --ort-root deps/onnxruntime-win-x64-1.22.1 --json-license deps/json-LICENSE.MIT --target win-x64 --output sdk/native/runtime
+          python sdk/native/package.py --build-dir build/native --ort-root deps/ort --json-license deps/json-LICENSE.MIT --notice DirectML-LICENSE.txt=deps/ort/notices/DirectML-LICENSE.txt --notice DirectML-ThirdPartyNotices.txt=deps/ort/notices/DirectML-ThirdPartyNotices.txt --target win-x64 --output sdk/native/runtime
           python -m pip wheel --no-deps ./sdk/python -w dist/wheels
           python -m pip install --no-deps (Get-ChildItem dist/wheels/*.whl).FullName
           dotnet pack sdk/csharp/Cureco.Inference/Cureco.Inference.csproj -c Release -o dist/nuget -p:RuntimeIdentifier=win-x64 "-p:CurecoNativeRuntimeDir=$pwd/sdk/native/runtime/bin"
@@ -78,3 +84,67 @@ jobs:
             dist/wheels/*.whl
             dist/nuget/*.nupkg
             sdk/native/runtime.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    # manylinux_2_28 matches the glibc baseline of the bundled ONNX Runtime.
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            package: Microsoft.ML.OnnxRuntime
+            target: linux-x64
+          - variant: gpu
+            package: Microsoft.ML.OnnxRuntime.Gpu.Linux
+            target: linux-x64-gpu
+    env:
+      PY: /opt/python/cp312-cp312/bin/python
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check public source
+        run: |
+          git config --global --add safe.directory "$PWD"
+          $PY .github/scripts/public_source.py
+      - name: Fetch public build dependencies
+        run: |
+          $PY -m pip install cmake ninja pytest onnx numpy Pillow
+          $PY .github/scripts/fetch_onnxruntime.py --package ${{ matrix.package }} --version $ORT_LINUX_VERSION --rid linux-x64 --output deps/ort
+          mkdir -p deps/json/nlohmann
+          curl -fsSL -o deps/json/nlohmann/json.hpp https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp
+          curl -fsSL -o deps/json-LICENSE.MIT https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT
+      - name: Build and package native SDK
+        run: |
+          export PATH="$(dirname $PY):$PATH"
+          cmake -S sdk/native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=$PWD/deps/ort -DCURECO_JSON_INCLUDE_DIR=$PWD/deps/json
+          cmake --build build/native
+          $PY sdk/native/package.py --build-dir build/native --ort-root deps/ort --json-license deps/json-LICENSE.MIT --target ${{ matrix.target }} --output sdk/native/runtime
+          if [ "${{ matrix.variant }}" = gpu ]; then $PY .github/scripts/gpu_variant.py sdk/python/pyproject.toml; fi
+          $PY -m pip wheel --no-deps ./sdk/python -w dist/wheels
+          $PY -m pip install --no-deps dist/wheels/*.whl
+      - name: Build consumers against packages
+        run: |
+          export PATH="$(dirname $PY):$PATH"
+          for e in c cpp; do
+            cmake -S examples/$e/minimal -B build/$e -G Ninja -DCMAKE_PREFIX_PATH=$PWD/sdk/native/runtime
+            cmake --build build/$e
+          done
+          mkdir -p build/examples
+          cp build/c/cureco_c_example build/cpp/cureco_cpp_example build/examples/
+      - name: Test packaged SDK
+        run: |
+          export PATH="$(dirname $PY):$PATH"
+          export CURECO_EXAMPLES_DIR=$PWD/build/examples
+          export LD_LIBRARY_PATH=$PWD/sdk/native/runtime/lib
+          $PY tests/integration/test_sdk.py build/fixtures
+          $PY -m pytest tests/integration sdk/python/tests -q
+          ctest --test-dir build/native --output-on-failure
+          $PY examples/python/minimal/infer.py build/fixtures/classification.onnx build/fixtures/image.png
+          cp sdk/native/runtime.zip dist/NativeSDK-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-build-inputs-${{ matrix.target }}
+          path: |
+            dist/wheels/*.whl
+            dist/NativeSDK-*.zip

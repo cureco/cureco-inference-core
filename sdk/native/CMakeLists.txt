@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(cureco_inference VERSION 0.2.0 LANGUAGES C CXX)
+# Keep libraries in lib/ on every distribution (RHEL-based images default to lib64).
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library install directory")
 include(GNUInstallDirs)
 include(CTest)
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Target ONNX Runtime SDK (include/ and lib/)")

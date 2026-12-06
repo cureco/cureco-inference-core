@@ -14,7 +14,8 @@ def runtime_files(sdk):
     if target == 'win-x64':
         tag, machine, folder, name = 'win_amd64', 0x8664, 'bin', 'cureco_inference.dll'
     elif target.startswith('linux-x64'):
-        tag, machine, folder, name = 'linux_x86_64', 62, 'lib', 'libcureco_inference.so'
+        # Built in a manylinux_2_28 environment, matching the bundled ONNX Runtime.
+        tag, machine, folder, name = 'manylinux_2_28_x86_64', 62, 'lib', 'libcureco_inference.so'
     elif target.startswith(('linux-arm64', 'jetson-orin-')):
         tag, machine, folder, name = 'linux_aarch64', 183, 'lib', 'libcureco_inference.so'
     else:
@@ -26,6 +27,8 @@ def runtime_files(sdk):
         raise RuntimeError('SDK must include Cureco and matching ONNX Runtime libraries')
     for binary in files:
         data = binary.read_bytes()
+        if binary.is_symlink():
+            continue
         if tag == 'win_amd64':
             offset = struct.unpack_from('<I', data, 0x3c)[0]
             valid = data[:2] == b'MZ' and data[offset:offset+4] == b'PE\x00\x00'
