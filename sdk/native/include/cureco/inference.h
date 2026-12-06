@@ -24,6 +24,9 @@ CI_API uint32_t ci_abi_version(void);
 CI_API const char *ci_last_error(void);
 /* JSON provider list owned by library, or null on error. */
 CI_API const char *ci_available_providers(void);
+/* options_json: null or a JSON object. "providers" is "auto" (default: first available NPU/GPU,
+ * CPU for unsupported operators, CPU alone if no accelerator loads) or a list of provider names.
+ * See docs/sdk/providers.md for allow_cpu_fallback, device_id and provider_options. */
 CI_API int ci_create(const char *model_path, const char *options_json, ci_engine **out);
 /* Raw ONNX metadata as JSON string values. CPU session without inference
    adapter validation. Caller releases *out with ci_result_destroy. */

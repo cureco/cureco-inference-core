@@ -7,7 +7,13 @@ sdk/python/pyproject.toml、sdk/csharpのcsproj、アプリのinstallerがそれ
 ## Native SDK
 
 CMake 3.24以降、C++17コンパイラ、対象OS/CPUのONNX Runtime SDK、
-nlohmann/jsonヘッダーが必要です。初期CPU検証はORT 1.22.1 / Windows x64です。
+nlohmann/jsonヘッダーが必要です。CIはWindows x64をORT DirectML版、
+Linux x64をmanylinux_2_28コンテナでORT CPU版・CUDA版から作ります（版は.github/workflows/validate.yml）。
+ORTのNuGetパッケージは.github/scripts/fetch_onnxruntime.pyでSDK構成に展開できます。
+
+```sh
+python .github/scripts/fetch_onnxruntime.py --package Microsoft.ML.OnnxRuntime --version 1.32.0 --rid linux-x64 --output deps/ort
+```
 公式依存物のLICENSEとThirdPartyNoticesを保持します。
 
 ```sh
@@ -17,7 +23,10 @@ python sdk/native/package.py --build-dir build/native --ort-root /path/to/onnxru
 ```
 
 既存出力は上書きしません。生成物はソース管理しません。
-Linux用プリセットもありますが、対応明示前に対象環境で横断テストが必要です。
+package.pyの--targetはwin-x64、linux-x64、linux-x64-gpu、linux-arm64です。
+DirectMLなど追加ランタイムのライセンスは--notice 名前=パスで同梱します。
+Linuxでは共有ライブラリをSONAME名で格納します。
+CUDA版wheelは.github/scripts/gpu_variant.pyでpyproject.tomlを書き換えてからビルドします。
 
 ## Python
 

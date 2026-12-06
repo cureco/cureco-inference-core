@@ -15,6 +15,35 @@ from PIL import Image
 from .types import InferenceResult
 
 
+# CUDA libraries that the ONNX Runtime CUDA provider opens, in dependency order.
+_CUDA_LIBRARIES = ('cudart', 'nvrtc', 'cublasLt', 'cublas', 'cufft', 'curand', 'cudnn')
+
+
+def _preload_cuda_libraries(runtime_dir):
+    """Make CUDA libraries from NVIDIA pip packages visible to a CUDA-enabled runtime.
+
+    System CUDA installations are found by the dynamic loader as usual. Packages
+    such as nvidia-cuda-runtime install under site-packages/nvidia/**/lib, which
+    is not on the loader path, so load them globally before the provider opens.
+    Missing libraries are ignored: the provider then reports the error, and
+    automatic provider selection falls back to the next device.
+    """
+    if not sys.platform.startswith('linux'):
+        return
+    if not any(p.name.startswith('libonnxruntime_providers_cuda') for p in Path(runtime_dir).iterdir()):
+        return
+    roots = [Path(p) / 'nvidia' for p in sys.path if p and (Path(p) / 'nvidia').is_dir()]
+    for name in _CUDA_LIBRARIES:
+        for root in roots:
+            found = sorted(root.glob(f'**/lib/lib{name}.so.*'), key=lambda p: len(p.name))
+            if found:
+                try:
+                    ct.CDLL(str(found[0]), mode=ct.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+
+
 class NativeInference:
     def __init__(self, library_path=None):
         path = library_path or os.environ.get('CURECO_NATIVE_LIBRARY')
@@ -30,6 +59,7 @@ class NativeInference:
         self._handle = ct.c_void_p()
         self._dll_directory = os.add_dll_directory(str(path.parent)) if os.name == 'nt' else None
         self.library_path = str(path)
+        _preload_cuda_libraries(path.parent)
         self._lib = ct.CDLL(self.library_path)
         lib = self._lib
         lib.ci_abi_version.restype = ct.c_uint32
@@ -81,14 +111,19 @@ class NativeInference:
         return json.loads(raw)
 
     def get_current_providers(self):
+        """Providers of the loaded session, in priority order (empty before loading)."""
         with self._lock:
-            return self.model_info['configured_providers'] if self._handle else []
+            return self.model_info['providers'] if self._handle else []
 
     def _check(self, status):
         if status:
             raise RuntimeError(self._lib.ci_last_error().decode('utf-8'))
 
     def load_model(self, model_path, providers=None, **options):
+        """Load a model. By default ("auto") the first available accelerator
+        (NPU, then GPU) is used with CPU for unsupported operators, falling back
+        to CPU alone when no accelerator can load the model. Pass a list of
+        provider names to require specific providers instead."""
         if providers is not None:
             options['providers'] = providers
         with self._lock:

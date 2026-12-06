@@ -9,6 +9,7 @@ nav:
   - C / C++: sdk/native.md
   - C#: sdk/csharp.md
   - モデル契約: sdk/model-contract.md
+  - 実行プロバイダ: sdk/providers.md
   - 簡易アプリ: inference-app/README.md
   - API: inference-app/api.md
   - ビルドと配布: building/README.md

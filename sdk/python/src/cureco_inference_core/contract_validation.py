@@ -3,6 +3,14 @@ import json
 import math
 
 
+def _compatible_shape(declared, actual):
+    """Fixed declared dimensions must match; symbolic or unknown ones accept any value
+    (ONNX Runtime may resolve them to constants through shape inference)."""
+    if not isinstance(declared, list) or len(declared) != len(actual):
+        return False
+    return all(not isinstance(d, int) or d == a for d, a in zip(declared, actual))
+
+
 def validate_session_contract(session, expected_task=None):
     metadata = session.get_modelmeta().custom_metadata_map
     if 'cureco_contract' not in metadata:
@@ -25,7 +33,8 @@ def validate_session_contract(session, expected_task=None):
             raise ValueError(f'ONNX {key} count mismatch')
         for item, tensor in zip(declared, tensors):
             if (not isinstance(item, dict) or item.get('name') != tensor.name
-                    or item.get('shape') != tensor.shape or f"tensor({item.get('dtype')})" != tensor.type):
+                    or not _compatible_shape(item.get('shape'), tensor.shape)
+                    or f"tensor({item.get('dtype')})" != tensor.type):
                 raise ValueError(f'ONNX {key} signature mismatch: {tensor.name}')
     preprocessing = c.get('preprocessing')
     if preprocessing is not None:
