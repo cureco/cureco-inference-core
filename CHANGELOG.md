@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Classification results list every class, highest confidence first, with class_id.
+
 ## 0.2.0
 
 - Common native inference with C, C++, Python and C# interfaces.

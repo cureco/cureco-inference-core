@@ -142,7 +142,8 @@ class NativeInference:
                 data = json.loads(self._lib.ci_result_json(result))
                 if data['task'] == 'classification':
                     # Python exposes task-specific owned result objects.
-                    return [{'label': item['label'], 'confidence': item['confidence']} for item in data['results']]
+                    return [{'class_id': item['class_id'], 'label': item['label'],
+                             'confidence': item['confidence']} for item in data['results']]
                 if data['task'] == 'detection':
                     return data['detections']
                 count = ct.c_size_t()
