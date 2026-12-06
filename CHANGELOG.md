@@ -18,6 +18,7 @@
 - Tiled (sliced) inference for detection and segmentation: overlapping windows, class-wise merging
   of detections (IoS/IoU), probability averaging for segmentation (`ci_run_with_options`,
   Python `tiling=`/`merge=`/`max_detections=`, C# `InferWithOptions`).
+- Activation maps of a chosen class: run option `activation_map_class` (Python `activation_map_class=`).
 - Per-pixel segmentation confidence (`ci_result_confidence`, Python `confidence`, C# `Confidence`).
 - ABI stays v1; only functions were added.
 - Optional classification activation maps: models that declare the `class_activation_map`
