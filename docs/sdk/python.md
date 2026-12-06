@@ -36,7 +36,7 @@ segments = engine.inference(image, tiling=True)  # 窓 = モデル入力サイ�
 
 | キー | 既定 | 内容 |
 | --- | --- | --- |
-| tile_width / tile_height | モデル入力サイズ | 窓の大きさ（元画像ピクセル） |
+| tile_width / tile_height | 契約のextensions.tiling、無ければモデル入力サイズ | 窓の大きさ（元画像ピクセル） |
 | overlap | 0.2 | 隣の窓と重ねる割合（0〜0.9） |
 | include_full_image | 検出はTrue、領域分割はFalse | 画像全体での推論も加える（大きな対象の取りこぼし防止） |
 

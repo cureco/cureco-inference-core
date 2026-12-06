@@ -39,6 +39,7 @@ struct ci_engine {
     std::vector<int64_t> image_shape;
     int64_t param_dim = 0;
     bool has_params = false;
+    int tile_width = 0, tile_height = 0;
     std::array<float, 3> mean{0, 0, 0}, stddev{1, 1, 1};
     std::mutex mutex;
 };
@@ -226,6 +227,18 @@ static void load(ci_engine &e, const char *path, const char *options) {
                      policy.value("background_mode", "") == "explicit") &&
                     policy.value("ignore_index", 0) == 255,
                 "Unsupported mask policy");
+    auto extensions = e.contract.is_null() ? json() : e.contract.value("extensions", json());
+    auto tiling = extensions.is_object() ? extensions.value("tiling", json()) : json();
+    if (!tiling.is_null()) {
+        require(tiling.is_object() && (e.task == "detection" || e.task == "segmentation"),
+                "Invalid tiling extension");
+        for (auto key : {"tile_width", "tile_height"}) {
+            require(tiling.contains(key) && tiling[key].is_number_integer() && tiling[key].get<int64_t>() >= 1 &&
+                        tiling[key].get<int64_t>() <= 32768,
+                    "Invalid tiling extension");
+            (std::string(key) == "tile_width" ? e.tile_width : e.tile_height) = tiling[key].get<int>();
+        }
+    }
     e.classes = e.metadata.value("idx_to_class", json::object());
     require(e.classes.is_object(), "Invalid class mapping");
     e.info = json({{"task", e.task},
@@ -351,8 +364,8 @@ static RunOptions parse_options(const ci_engine &e, const char *text) {
                 "Tiling applies only to detection and segmentation");
         auto &t = o.tiling;
         t.enabled = true;
-        t.tile_width = static_cast<int>(e.image_shape[3]);
-        t.tile_height = static_cast<int>(e.image_shape[2]);
+        t.tile_width = e.tile_width ? e.tile_width : static_cast<int>(e.image_shape[3]);
+        t.tile_height = e.tile_height ? e.tile_height : static_cast<int>(e.image_shape[2]);
         t.include_full_image = e.task == "detection";
         for (auto key : {"tile_width", "tile_height"})
             if (tiling.contains(key)) {

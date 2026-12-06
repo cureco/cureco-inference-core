@@ -40,7 +40,8 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
  *   confidence_threshold  number in [0,1], default 0.25 (detection only)
  *   max_detections        integer >= 0, 0 = unlimited; detections are sorted by confidence
  *   tiling                object; enables tiled (sliced) inference for detection/segmentation:
- *     tile_width, tile_height  window size in source pixels (1..32768), default = model input size
+ *     tile_width, tile_height  window size in source pixels (1..32768); default = the contract's
+ *                              extensions.tiling, else the model input size
  *     overlap                  fraction of a window shared with its neighbour, [0,0.9], default 0.2
  *     include_full_image       also run on the whole image; default true for detection
  *   merge                 object; how tiled detections are merged (class-wise greedy suppression):

@@ -288,6 +288,18 @@ def test_nonfinite_detection_score_is_reported(tmp_path):
             native.inference(Image.new('RGB', (24, 16)))
 
 
+def test_contract_tiling_extension_sets_default_window(engine, tmp_path):
+    def mutate(c, m):
+        c['extensions'] = {'tiling': {'tile_width': 12, 'tile_height': 8}}
+    engine.load_model(str(write_model(tmp_path/'seg.onnx', 'segmentation', mutate=mutate)))
+    result = engine.inference(np.zeros((16, 24, 3), np.uint8), tiling={'overlap': 0})
+    assert result['tiles'] == 4
+    def broken(c, m):
+        c['extensions'] = {'tiling': {'tile_width': 0, 'tile_height': 8}}
+    with pytest.raises(RuntimeError, match='tiling extension'):
+        engine.load_model(str(write_model(tmp_path/'bad.onnx', 'segmentation', mutate=broken)))
+
+
 def test_tiling_rejected_for_classification(engine, tmp_path):
     engine.load_model(str(write_model(tmp_path/'cls.onnx')))
     with pytest.raises(RuntimeError, match='Tiling'):
