@@ -42,6 +42,8 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
 /* Same as ci_run with run options as a JSON object (null or "" = defaults):
  *   confidence_threshold  number in [0,1], default 0.25 (detection only)
  *   max_detections        integer >= 0, 0 = unlimited; detections are sorted by confidence
+ *   activation_map_class  integer class id; the activation map is computed for this class instead
+ *                         of the top class (classification models with activation maps only)
  *   tiling                object; enables tiled (sliced) inference for detection/segmentation:
  *     tile_width, tile_height  window size in source pixels (1..32768); default = the contract's
  *                              extensions.tiling, else the model input size
@@ -61,7 +63,7 @@ CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
 /* Segmentation per-pixel confidence of the mask class, float32 in [0,1], same layout as the mask;
  * otherwise null. */
 CI_API const float *ci_result_confidence(const ci_result *result, size_t *count);
-/* Classification activation map of the top class, float32 row-major, 0..1 (1 = strongest), when the
+/* Classification activation map of the top class (or of options' activation_map_class), float32 row-major, 0..1 (1 = strongest), when the
  * model declares the class_activation_map contract extension; otherwise null. The grid covers the
  * whole input image. Owned by the result. */
 CI_API const float *ci_result_activation_map(const ci_result *result, int32_t *width, int32_t *height);

@@ -150,7 +150,7 @@ class NativeInference:
         return self.model_info['task']
 
     def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
-                  tiling=None, merge=None, max_detections=None) -> InferenceResult:
+                  tiling=None, merge=None, max_detections=None, activation_map_class=None) -> InferenceResult:
         """Run one image.
 
         tiling: None, True (model input size windows) or a dict with tile_width, tile_height,
@@ -158,13 +158,16 @@ class NativeInference:
         objects keep their resolution; detections are merged, segmentation probabilities averaged.
         merge: dict with metric ("ios" or "iou") and threshold for merging tiled detections.
         max_detections: keep at most this many detections, highest confidence first.
+        activation_map_class: for classification models with activation maps, return the map of
+        this class id instead of the top class (results[0]['activation_map'] still holds it).
         """
         with self._lock:
             return self._inference(image, params, confidence_threshold=confidence_threshold, color=color,
-                                   tiling=tiling, merge=merge, max_detections=max_detections)
+                                   tiling=tiling, merge=merge, max_detections=max_detections,
+                                   activation_map_class=activation_map_class)
 
     def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
-                   tiling=None, merge=None, max_detections=None):
+                   tiling=None, merge=None, max_detections=None, activation_map_class=None):
         if isinstance(image, Image.Image):
             array = np.asarray(image.convert('RGB'))
             color = 'RGB'
@@ -193,7 +196,7 @@ class NativeInference:
             result = ct.c_void_p()
             frame = (self._handle, array.ctypes.data, array.nbytes, array.shape[1], array.shape[0],
                      array.strides[0], {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color], values.ctypes.data, values.size)
-            if tiling is None and merge is None and max_detections is None:
+            if tiling is None and merge is None and max_detections is None and activation_map_class is None:
                 self._check(self._lib.ci_run(*frame, confidence_threshold, ct.byref(result)))
             else:
                 options = {'confidence_threshold': confidence_threshold}
@@ -203,6 +206,8 @@ class NativeInference:
                     options['merge'] = dict(merge)
                 if max_detections is not None:
                     options['max_detections'] = max_detections
+                if activation_map_class is not None:
+                    options['activation_map_class'] = int(activation_map_class)
                 self._check(self._lib.ci_run_with_options(*frame, json.dumps(options).encode('utf-8'),
                                                           ct.byref(result)))
             try:
@@ -227,7 +232,7 @@ class NativeInference:
                 self._lib.ci_result_destroy(result)
 
     def _activation_map(self, result):
-        """Top-class activation map as an owned float32 array (height, width), values 0..1."""
+        """Activation map (top class, or activation_map_class) as an owned float32 array (height, width), 0..1."""
         if not self._has_activation_map:
             return None
         width, height = ct.c_int32(), ct.c_int32()

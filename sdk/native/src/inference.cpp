@@ -521,6 +521,7 @@ struct RunOptions {
     double merge_threshold = 0.5;
     size_t max_detections = 0;
     bool sorted = false;
+    int64_t activation_class = -1;  // -1: the top class
 };
 static void only_keys(const json &object, std::initializer_list<const char *> allowed, const std::string &where) {
     require(object.is_object(), where + " must be an object");
@@ -532,7 +533,15 @@ static RunOptions parse_options(const ci_engine &e, const char *text) {
     RunOptions o;
     o.sorted = true;
     auto config = json::parse(text && *text ? text : "{}");
-    only_keys(config, {"confidence_threshold", "tiling", "merge", "max_detections"}, "options");
+    only_keys(config, {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class"},
+              "options");
+    if (config.contains("activation_map_class")) {
+        require(e.task == "classification" && !e.activation_output.empty(),
+                "activation_map_class requires a model with class activation maps");
+        require(config["activation_map_class"].is_number_integer() && config["activation_map_class"].get<int64_t>() >= 0,
+                "activation_map_class must be a non-negative integer");
+        o.activation_class = config["activation_map_class"].get<int64_t>();
+    }
     if (config.contains("confidence_threshold")) {
         require(config["confidence_threshold"].is_number(), "confidence_threshold must be a number");
         o.threshold = config["confidence_threshold"].get<float>();
@@ -734,8 +743,11 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
             auto id = static_cast<int64_t>(i);
             data["results"].push_back({{"class_id", id}, {"label", label(e, id)}, {"confidence", probs[i] / sum}});
         }
-        if (!e.activation_output.empty())
-            data["activation_map"] = activation_map(*result, output[1], best - p, static_cast<int64_t>(n));
+        if (!e.activation_output.empty()) {
+            int64_t id = options.activation_class >= 0 ? options.activation_class : best - p;
+            require(id < static_cast<int64_t>(n), "activation_map_class out of range");
+            data["activation_map"] = activation_map(*result, output[1], id, static_cast<int64_t>(n));
+        }
     } else if (e.task == "detection") {
         std::vector<Detection> found;
         for (auto &r : regions) {

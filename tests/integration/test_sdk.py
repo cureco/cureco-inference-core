@@ -125,6 +125,30 @@ def test_classification_activation_map(engine, tmp_path):
     assert heat[:2, 3:].mean() < 0.1 and heat[2:, :3].mean() < 0.1
 
 
+def test_activation_map_of_a_requested_class(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'cam.onnx', activation_map=True)), ['CPUExecutionProvider'])
+    image = np.zeros((16, 24, 3), np.uint8)
+    image[:, :, 1] = 255             # green everywhere: the top class
+    image[8:, :12, 2] = 200          # some blue in the bottom-left quarter
+    top = engine.inference(image)
+    assert top[0]['label'] == 'green'
+    blue = engine.inference(image, activation_map_class=2)
+    assert blue[0]['label'] == 'green'  # ranking is unchanged; only the map differs
+    heat = blue[0]['activation_map']
+    assert heat.max() == pytest.approx(1.0)
+    assert heat[2:, :3].mean() > 0.9 and heat[:2, :].mean() < 0.1
+    assert np.allclose(engine.inference(image, activation_map_class=1)[0]['activation_map'], top[0]['activation_map'])
+    assert not engine.inference(image, activation_map_class=0)[0]['activation_map'].any()  # no red: all zero
+    with pytest.raises(RuntimeError):
+        engine.inference(image, activation_map_class=3)
+
+
+def test_activation_map_class_requires_activation_maps(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'plain.onnx')), ['CPUExecutionProvider'])
+    with pytest.raises(RuntimeError):
+        engine.inference(Image.new('RGB', (12, 8)), activation_map_class=0)
+
+
 def test_models_without_activation_map_return_none(engine, tmp_path):
     engine.load_model(str(write_model(tmp_path/'plain.onnx')), ['CPUExecutionProvider'])
     assert 'activation_map' not in engine.inference(Image.new('RGB', (12, 8), (255, 0, 0)))[0]
