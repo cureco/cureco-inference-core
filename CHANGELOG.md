@@ -15,6 +15,9 @@
   sizes ONNX Runtime resolves; fixed dimensions, names, dtypes and ranks must match.
 - Linux x64 wheels: cureco-inference-core (CPU) and cureco-inference-core-gpu (CUDA 13).
 - Classification results list every class, highest confidence first, with class_id.
+- Optional classification activation maps: models that declare the `class_activation_map`
+  contract extension return the top-class map (0..1) through `ci_result_activation_map`,
+  Python `activation_map` and C# `InferenceResult.ActivationMap`. ABI v1 is unchanged (function added).
 
 ## 0.2.0
 

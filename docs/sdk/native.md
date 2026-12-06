@@ -27,5 +27,7 @@ Linuxではlibをライブラリ探索パスへ追加するかRPATHを設定し�
 ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用します。
 入力バッファはci_run完了まで有効に保ちます。
 結果JSONとint32 maskはci_result_destroyまで有効で、保持する場合はコピーします。
+判定根拠マップを持つ分類モデルでは、ci_result_activation_mapが1位クラスのfloat32格子（行優先、0〜1）と幅・高さを返します。
+結果JSONにはactivation_map（class_id、width、height）が入ります。持たないモデルではnullと0を返します。
 戻り値でエラーを確認し、同じスレッドでci_last_errorを読みます。文字列はUTF-8です。
 C++のEngineとResultは破棄時にリソースを解放します。詳細は公開ヘッダーを参照してください。

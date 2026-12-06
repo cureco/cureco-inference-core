@@ -13,7 +13,8 @@ from cureco_inference_core import CurecoInference, NativeInference
 from cureco_inference_core.contract import validate_contract
 
 
-def write_model(path, task='classification', batched=False, empty=False, parameters=False, mutate=None):
+def write_model(path, task='classification', batched=False, empty=False, parameters=False, mutate=None,
+                activation_map=False):
     inputs = [H.make_tensor_value_info('img_tensor', T.FLOAT, ['batch', 3, 8, 12])]
     if task == 'classification':
         outputs = [H.make_tensor_value_info('output', T.FLOAT, ['batch', 3])]
@@ -21,6 +22,10 @@ def write_model(path, task='classification', batched=False, empty=False, paramet
         if parameters:
             inputs.append(H.make_tensor_value_info('param_tensor', T.FLOAT, ['batch', 3]))
             nodes.append(H.make_node('Add', ['mean', 'param_tensor'], ['output']))
+        if activation_map:
+            # Per-class map = the matching input channel on a 4x6 grid (average pooled 2x2).
+            outputs.append(H.make_tensor_value_info('cam', T.FLOAT, ['batch', 3, 4, 6]))
+            nodes.append(H.make_node('AveragePool', ['img_tensor'], ['cam'], kernel_shape=[2, 2], strides=[2, 2]))
     elif task == 'segmentation':
         outputs = [H.make_tensor_value_info('output', T.FLOAT, ['batch', 3, 8, 12])]
         nodes = [H.make_node('Identity', ['img_tensor'], ['output'])]
@@ -47,6 +52,9 @@ def write_model(path, task='classification', batched=False, empty=False, paramet
     if task == 'detection':
         c['output_semantics'] = dict(boxes='xyxy', coordinate_space='input_image_pixels', labels='zero_based_class_id', scores='confidence')
         c['nms'] = 'not_applied' if batched else 'inside_graph'
+    if activation_map:
+        c['extensions'] = {'class_activation_map': {'output': 'cam', 'layout': 'NCHW', 'class_axis': 1,
+                                                    'method': 'grad_cam', 'values': 'non_negative_unnormalized'}}
     if mutate:
         mutate(c, metadata)
     metadata['cureco_contract'] = c
@@ -98,6 +106,39 @@ def test_segmentation(engine, tmp_path):
     assert result['mask'].shape == (17, 25)
     assert result['mask'].dtype == np.int32
     assert (result['mask'] == 1).all()
+
+
+def test_classification_activation_map(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'cam.onnx', activation_map=True)), ['CPUExecutionProvider'])
+    assert [o['name'] for o in engine.model_outputs] == ['output', 'cam']
+    image = np.zeros((16, 24, 3), np.uint8)
+    image[:8, :12, 1] = 255          # green, top-left quarter
+    image[8:, 12:, 1] = 128          # weaker green, bottom-right quarter
+    result = engine.inference(image)
+    assert result[0]['label'] == 'green'
+    heat = result[0]['activation_map']
+    assert heat.dtype == np.float32 and heat.shape == (4, 6)
+    assert heat.max() == pytest.approx(1.0)
+    # Bicubic resizing softens the quarter borders, so compare the quarters, not single cells.
+    assert heat[:2, :3].mean() > 0.9
+    assert heat[2:, 3:].mean() == pytest.approx(128 / 255, abs=0.06)
+    assert heat[:2, 3:].mean() < 0.1 and heat[2:, :3].mean() < 0.1
+
+
+def test_models_without_activation_map_return_none(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'plain.onnx')), ['CPUExecutionProvider'])
+    assert 'activation_map' not in engine.inference(Image.new('RGB', (12, 8), (255, 0, 0)))[0]
+
+
+@pytest.mark.parametrize('case', ['undeclared', 'wrong_name', 'layout'])
+def test_activation_map_must_be_declared(engine, tmp_path, case):
+    def mutate(c, m):
+        if case == 'undeclared': del c['extensions']
+        elif case == 'wrong_name': c['extensions']['class_activation_map']['output'] = 'heat'
+        else: c['extensions']['class_activation_map']['layout'] = 'NHWC'
+    with pytest.raises((RuntimeError, ValueError)):
+        engine.load_model(str(write_model(tmp_path/'bad-cam.onnx', activation_map=True, mutate=mutate)),
+                          ['CPUExecutionProvider'])
 
 
 @pytest.mark.parametrize('case', ['layout', 'names', 'normalization', 'nms', 'mask'])
