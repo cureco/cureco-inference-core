@@ -20,7 +20,7 @@ PyPI receives the Windows x64 and Linux x64 (CPU) wheels. The Linux CUDA wheel
 only as a GitHub Release asset.
 
 Run `release.yml` with a version tag to build every package from the current
-commit and create a draft GitHub Release with the assets, `SHA256SUMS.txt` and
+commit and create a draft GitHub Release with the assets, the notes in `.github/release-notes/<tag>.md`, `SHA256SUMS.txt` and
 `release-catalog.json`. Publishing the draft starts registry publishing.
 
 Stable GitHub Releases trigger production publishing; prereleases trigger the

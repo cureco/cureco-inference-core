@@ -7,6 +7,10 @@ on:
         description: Version tag to create (for example v0.3.0)
         required: true
         type: string
+      notes_only:
+        description: Only replace the notes of an existing release with .github/release-notes/<tag>.md
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +20,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  notes:
+    if: ${{ inputs.notes_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release edit "$TAG" --notes-file ".github/release-notes/$TAG.md"
+
   build:
+    if: ${{ !inputs.notes_only }}
     uses: ./.github/workflows/validate.yml
 
   draft:
@@ -46,4 +63,7 @@ jobs:
       - name: Create draft release
         # A draft is not public and does not trigger publishing. Publishing the
         # draft (by a maintainer) starts the PyPI and NuGet workflows.
-        run: gh release create "$TAG" release/* --draft --target "$GITHUB_SHA" --title "Inference SDK and sample app ${TAG#v}" --notes "Draft created from $GITHUB_SHA."
+        run: |
+          notes=".github/release-notes/$TAG.md"
+          [ -f "$notes" ] || { echo "Missing $notes"; exit 1; }
+          gh release create "$TAG" release/* --draft --target "$GITHUB_SHA" --title "Inference SDK and sample app ${TAG#v}" --notes-file "$notes"
