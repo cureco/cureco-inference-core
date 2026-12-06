@@ -30,6 +30,8 @@ int[]? mask = result.Mask;
 
 PixelFormatでRGB/BGR/Grayを指定できます。ストライドはバイト単位です。
 Dataは所有されたJSON、Maskは入力画像解像度のint32配列です。エンジン破棄後も結果は有効です。
+タイル推論などはInferWithOptions(image, width, height, stride, optionsJson)で指定します。
+領域分割ではConfidenceに画素ごとの信頼度（float）が入ります。
 補助入力はparametersで渡します。同一エンジンの推論・破棄は直列化されます。
 [簡易アプリ](../inference-app/README.md)が画像デコード・可視化・APIの応用例です。
 SDK自体はGUIやHTTPに依存しません。

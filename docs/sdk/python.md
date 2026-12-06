@@ -23,6 +23,32 @@ with CurecoInference() as engine:
 セグメンテーションはmask（numpy.int32）などを含む辞書です。
 maskは入力画像解像度です。保存時にクラスIDを8bitへ無条件に縮めないでください。
 
+## 小さな対象を拾うタイル推論
+
+大きな画像を1回でモデル入力サイズへ縮めると、小さな対象が数ピクセルに潰れて見えなくなります。
+tilingを指定すると、画像を重なりのある窓に切って窓ごとに推論し、元画像座標へ戻して結合します。
+物体検出と領域分割で使えます。
+
+```python
+found = engine.inference(image, tiling={"tile_width": 640, "tile_height": 640, "overlap": 0.2})
+segments = engine.inference(image, tiling=True)  # 窓 = モデル入力サイズ
+```
+
+| キー | 既定 | 内容 |
+| --- | --- | --- |
+| tile_width / tile_height | モデル入力サイズ | 窓の大きさ（元画像ピクセル） |
+| overlap | 0.2 | 隣の窓と重ねる割合（0〜0.9） |
+| include_full_image | 検出はTrue、領域分割はFalse | 画像全体での推論も加える（大きな対象の取りこぼし防止） |
+
+検出は窓の境目で重複した枠を、クラスごとに信頼度の高い順で1つにまとめます。
+merge={"metric": "ios", "threshold": 0.5}で基準を変えられます。
+iosは小さい方の枠に対する重なり、iouは和集合に対する重なりです。
+max_detectionsを指定すると信頼度の高い順に件数を絞ります。
+領域分割は窓が重なる画素でクラス確率を平均します。窓の数だけ推論するので処理時間は増えます。
+結果にはtilesに実行した窓の数が入ります。
+
+領域分割の結果にはconfidence（numpy.float32、maskと同じ形）が入り、各画素のmaskクラスの確率です。
+
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
 コンテキストマネージャーまたはclose()で解放します。同一エンジンの処理は直列化されます。

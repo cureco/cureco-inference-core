@@ -25,6 +25,8 @@ WindowsではSDKのbin内のDLLを実行ファイルと同じフォルダに置�
 Linuxではlibをライブラリ探索パスへ追加するかRPATHを設定します。
 
 ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用します。
+タイル推論・検出件数の上限などはci_run_with_optionsにJSONで指定します（キーはinference.hを参照）。
+領域分割の画素ごとの信頼度はci_result_confidenceで取得します（float32、maskと同じ並び）。
 入力バッファはci_run完了まで有効に保ちます。
 結果JSONとint32 maskはci_result_destroyまで有効で、保持する場合はコピーします。
 戻り値でエラーを確認し、同じスレッドでci_last_errorを読みます。文字列はUTF-8です。

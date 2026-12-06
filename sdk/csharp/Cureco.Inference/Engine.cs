@@ -16,7 +16,11 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern unsafe int ci_run(
         EngineHandle handle, byte* pixels, nuint bytes, int width, int height, nuint stride, int format,
         float* parameters, nuint count, float threshold, out IntPtr result);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern unsafe int ci_run_with_options(
+        EngineHandle handle, byte* pixels, nuint bytes, int width, int height, nuint stride, int format,
+        float* parameters, nuint count, [MarshalAs(UnmanagedType.LPUTF8Str)] string? options, out IntPtr result);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_json(ResultHandle handle);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_confidence(ResultHandle handle, out nuint count);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr ci_result_mask(ResultHandle handle, out nuint count);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern void ci_result_destroy(IntPtr handle);
     internal static void Check(int status) { if (status != 0) throw new InvalidOperationException(Marshal.PtrToStringUTF8(ci_last_error())); }
@@ -32,7 +36,11 @@ internal sealed class ResultHandle : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { Native.ci_result_destroy(handle); return true; }
 }
 public enum PixelFormat { RGB = 0, BGR = 1, Gray = 2 }
-public sealed record InferenceResult(JsonElement Data, int[]? Mask);
+public sealed record InferenceResult(JsonElement Data, int[]? Mask)
+{
+    /// <summary>Segmentation per-pixel confidence of the mask class; null for other tasks.</summary>
+    public float[]? Confidence { get; init; }
+}
 public sealed class Engine : IDisposable
 {
     private readonly EngineHandle handle;
@@ -44,8 +52,19 @@ public sealed class Engine : IDisposable
         handle = new EngineHandle(value);
     }
     public JsonElement ModelInfo { get { lock (gate) { ObjectDisposedException.ThrowIf(handle.IsClosed, this); return JsonSerializer.Deserialize<JsonElement>(Marshal.PtrToStringUTF8(Native.ci_model_info(handle))!); } } }
-    public unsafe InferenceResult Infer(byte[] image, int width, int height, int stride,
-                                       PixelFormat format = PixelFormat.RGB, float[]? parameters = null, float threshold = 0.25f)
+    public InferenceResult Infer(byte[] image, int width, int height, int stride,
+                                 PixelFormat format = PixelFormat.RGB, float[]? parameters = null, float threshold = 0.25f)
+        => Run(image, width, height, stride, format, parameters, threshold, null);
+    /// <summary>Run with an options JSON object (tiling, merge, max_detections, confidence_threshold);
+    /// see ci_run_with_options in inference.h.</summary>
+    public InferenceResult InferWithOptions(byte[] image, int width, int height, int stride, string optionsJson,
+                                            PixelFormat format = PixelFormat.RGB, float[]? parameters = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsJson);
+        return Run(image, width, height, stride, format, parameters, 0, optionsJson);
+    }
+    private unsafe InferenceResult Run(byte[] image, int width, int height, int stride, PixelFormat format,
+                                       float[]? parameters, float threshold, string? options)
     {
         lock (gate)
         {
@@ -56,14 +75,20 @@ public sealed class Engine : IDisposable
         IntPtr value;
         fixed (byte* pixels = image)
         fixed (float* values = parameters)
-            Native.Check(Native.ci_run(handle, pixels, (nuint)image.Length, width, height, (nuint)stride,
-                                      (int)format, values, (nuint)parameters.Length, threshold, out value));
+            Native.Check(options is null
+                ? Native.ci_run(handle, pixels, (nuint)image.Length, width, height, (nuint)stride,
+                                (int)format, values, (nuint)parameters.Length, threshold, out value)
+                : Native.ci_run_with_options(handle, pixels, (nuint)image.Length, width, height, (nuint)stride,
+                                             (int)format, values, (nuint)parameters.Length, options, out value));
         using var result = new ResultHandle(value);
         var data = JsonSerializer.Deserialize<JsonElement>(Marshal.PtrToStringUTF8(Native.ci_result_json(result))!);
         var ptr = Native.ci_result_mask(result, out var count);
         int[]? mask = null;
         if (count > 0) { mask = new int[checked((int)count)]; Marshal.Copy(ptr, mask, 0, mask.Length); }
-        return new InferenceResult(data, mask);
+        ptr = Native.ci_result_confidence(result, out count);
+        float[]? confidence = null;
+        if (count > 0) { confidence = new float[checked((int)count)]; Marshal.Copy(ptr, confidence, 0, confidence.Length); }
+        return new InferenceResult(data, mask) { Confidence = confidence };
         }
     }
     public void Dispose() { lock (gate) handle.Dispose(); }

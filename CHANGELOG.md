@@ -3,6 +3,11 @@
 ## Unreleased
 
 - Classification results list every class, highest confidence first, with class_id.
+- Tiled (sliced) inference for detection and segmentation: overlapping windows, class-wise merging
+  of detections (IoS/IoU), probability averaging for segmentation (`ci_run_with_options`,
+  Python `tiling=`/`merge=`/`max_detections=`, C# `InferWithOptions`).
+- Per-pixel segmentation confidence (`ci_result_confidence`, Python `confidence`, C# `Confidence`).
+- ABI stays v1; only functions were added.
 
 ## 0.2.0
 
