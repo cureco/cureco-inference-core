@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -70,6 +71,19 @@ static json signature(Ort::Session &s, bool input) {
         items.push_back({{"name", name.get()}, {"shape", dims}, {"dtype", dtype}});
     }
     return items;
+}
+// Models are read here and passed to ONNX Runtime as bytes: some Windows builds
+// convert file paths to the ANSI code page and reject non-ASCII names.
+// Models with external data files are therefore not supported.
+static std::vector<char> read_model(const char *path) {
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    require(file.good(), std::string("Cannot open model file: ") + path);
+    auto size = static_cast<std::streamsize>(file.tellg());
+    require(size > 0, std::string("Model file is empty: ") + path);
+    std::vector<char> data(static_cast<size_t>(size));
+    file.seekg(0);
+    require(static_cast<bool>(file.read(data.data(), size)), std::string("Cannot read model file: ") + path);
+    return data;
 }
 // Accelerated providers tried by "auto", most specific first. TensorRT is left
 // out because building its engines can take minutes; request it explicitly.
@@ -151,7 +165,8 @@ static std::unique_ptr<Ort::Session> open_session(const json &config, const char
         else
             throw std::runtime_error("Provider not yet supported by native SDK: " + provider);
     }
-    return std::make_unique<Ort::Session>(environment(), std::filesystem::u8path(path).c_str(), opts);
+    auto model = read_model(path);
+    return std::make_unique<Ort::Session>(environment(), model.data(), model.size(), opts);
 }
 static void load(ci_engine &e, const char *path, const char *options) {
     auto config = json::parse(options ? options : "{}");
@@ -578,7 +593,8 @@ int ci_read_metadata(const char *path, ci_result **out) {
         require(path && out, "Null metadata argument");
         Ort::SessionOptions opts;
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-        Ort::Session session(environment(), std::filesystem::u8path(path).c_str(), opts);
+        auto model = read_model(path);
+        Ort::Session session(environment(), model.data(), model.size(), opts);
         Ort::AllocatorWithDefaultOptions allocator;
         auto metadata = session.GetModelMetadata();
         json values = json::object();

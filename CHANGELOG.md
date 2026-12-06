@@ -9,6 +9,8 @@
 - DirectML, OpenVINO, QNN, Vitis AI, Core ML, XNNPACK and WebGPU can be requested
   explicitly, with per-provider options.
 - Windows packages bundle the DirectML build of ONNX Runtime.
+- Models are read by the SDK and passed to ONNX Runtime from memory, so non-ASCII
+  model paths work on every Windows build. Models with external data files are not supported.
 - Linux x64 wheels: cureco-inference-core (CPU) and cureco-inference-core-gpu (CUDA 13).
 - Classification results list every class, highest confidence first, with class_id.
 

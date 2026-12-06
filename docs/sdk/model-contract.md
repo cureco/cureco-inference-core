@@ -10,6 +10,7 @@ ONNXメタデータcureco_contractにJSONで保存します。
 | detection | boxes: float32、labels: int64、scores: float32 | 元画像座標xyxy・ラベル・信頼度 |
 | segmentation | output: float32 [B,C,H,W] logits | 元画像解像度のint32クラスIDマスク |
 
+ONNXは1ファイルで完結している必要があります（外部データファイルには非対応）。
 画像入力はimg_tensor、float32 NCHW、3チャネル、固定のモデル入力高さ・幅です。
 1回の呼び出しは画像1枚です。分類の補助入力にはparam_tensorを使いSDKからfloat配列を渡します。
 簡易アプリは補助入力が必要なモデルを拒否します。
