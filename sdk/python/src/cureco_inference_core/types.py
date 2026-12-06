@@ -21,6 +21,7 @@ class ModelOutputInfo(TypedDict):
 
 
 class ClassificationResult(TypedDict):
+    class_id: int
     label: str
     confidence: float
 

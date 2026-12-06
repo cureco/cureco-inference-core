@@ -350,11 +350,19 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
             require(std::isfinite(p[i]), "Non-finite logits");
         auto best = std::max_element(p, p + n);
         double sum = 0;
+        std::vector<double> probs(n);
         for (size_t i = 0; i < n; ++i)
-            sum += std::exp(double(p[i] - *best));
-        int64_t id = best - p;
-        data["results"] =
-            json::array({{{"class_id", id}, {"label", label(e, id)}, {"confidence", 1.0 / sum}}});
+            sum += probs[i] = std::exp(double(p[i] - *best));
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i)
+            order[i] = i;
+        // All classes, highest confidence first; ties keep class order.
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return probs[a] > probs[b]; });
+        data["results"] = json::array();
+        for (size_t i : order) {
+            auto id = static_cast<int64_t>(i);
+            data["results"].push_back({{"class_id", id}, {"label", label(e, id)}, {"confidence", probs[i] / sum}});
+        }
     } else if (e.task == "detection") {
         auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
         require((shape.size() == 2 && shape[1] == 4) || (shape.size() == 3 && shape[0] == 1 && shape[2] == 4),

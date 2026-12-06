@@ -6,7 +6,7 @@ ONNXメタデータcureco_contractにJSONで保存します。
 
 | タスク | グラフ出力 | 結果 |
 | --- | --- | --- |
-| classification | output: float32 [B,C] logits | ラベル・信頼度 |
+| classification | output: float32 [B,C] logits | 全クラスのラベル・信頼度（降順） |
 | detection | boxes: float32、labels: int64、scores: float32 | 元画像座標xyxy・ラベル・信頼度 |
 | segmentation | output: float32 [B,C,H,W] logits | 元画像解像度のint32クラスIDマスク |
 

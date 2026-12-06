@@ -71,6 +71,10 @@ def test_classification_parameters(engine, tmp_path):
     result = engine.inference(Image.new('RGB', (24, 16), (255, 0, 0)), [0, 3, 0])
     assert result[0]['label'] == 'green'
     assert result[0]['confidence'] == pytest.approx(np.exp(3)/(np.exp(1)+np.exp(3)+1), abs=1e-6)
+    # Every class is returned, highest confidence first.
+    assert [r['label'] for r in result] == ['green', 'red', 'blue']
+    assert [r['class_id'] for r in result] == [1, 0, 2]
+    assert sum(r['confidence'] for r in result) == pytest.approx(1.0, abs=1e-6)
     with pytest.raises((RuntimeError, ValueError)):
         engine.inference(Image.new('RGB', (12, 8)), [1])
 
