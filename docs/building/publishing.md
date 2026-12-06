@@ -15,6 +15,10 @@ workflow filename, and environment above. NuGet workflows read the registry
 profile name from the `NUGET_USER` and `TESTNUGET_USER` GitHub Actions variables,
 respectively. Long-lived API keys are not required.
 
+PyPI receives the Windows x64 and Linux x64 (CPU) wheels. The Linux CUDA wheel
+`cureco-inference-core-gpu` exceeds the PyPI file size limit and is distributed
+only as a GitHub Release asset.
+
 Stable GitHub Releases trigger production publishing; prereleases trigger the
 test registries. Workflows also support manual execution with a release tag.
 The `verify_only` option checks the package without uploading it. A published
