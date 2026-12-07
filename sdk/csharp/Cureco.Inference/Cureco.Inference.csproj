@@ -4,8 +4,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <PackageId>Cureco.Inference</PackageId>
-    <Version>0.2.0</Version>
+    <PackageId>Cureco.Inference.Core</PackageId>
+    <Version>0.3.0</Version>
     <Description>Cureco inference C ABI v1 wrapper. Requires the matching native SDK.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

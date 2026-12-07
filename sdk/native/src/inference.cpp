@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -10,6 +12,8 @@
 #include <onnxruntime_cxx_api.h>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 using json = nlohmann::json;
 static thread_local std::string last_error;
@@ -28,15 +32,21 @@ static size_t product(size_t a, size_t b) {
 struct ci_result {
     std::string text;
     std::vector<int32_t> mask;
+    std::vector<float> confidence;
+    std::vector<float> activation;
+    int32_t activation_width = 0, activation_height = 0;
 };
 struct ci_engine {
     std::unique_ptr<Ort::Session> session;
     json metadata, contract, classes;
-    std::string task, info;
+    std::string task, info, provider_selection;
+    std::vector<std::string> providers, provider_failures;
     std::vector<std::string> inputs, outputs;
+    std::string activation_output;
     std::vector<int64_t> image_shape;
     int64_t param_dim = 0;
     bool has_params = false;
+    int tile_width = 0, tile_height = 0;
     std::array<float, 3> mean{0, 0, 0}, stddev{1, 1, 1};
     std::mutex mutex;
 };
@@ -68,18 +78,71 @@ static json signature(Ort::Session &s, bool input) {
     }
     return items;
 }
-static void load(ci_engine &e, const char *path, const char *options) {
-    auto config = json::parse(options ? options : "{}");
-    auto providers = config.value("providers", std::vector<std::string>{"CPUExecutionProvider"});
-    require(!providers.empty(), "At least one execution provider is required");
-    auto available = Ort::GetAvailableProviders();
+// Models are read here and passed to ONNX Runtime as bytes: some Windows builds
+// convert file paths to the ANSI code page and reject non-ASCII names.
+// Models with external data files are therefore not supported.
+static std::vector<char> read_model(const char *path) {
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    require(file.good(), std::string("Cannot open model file: ") + path);
+    auto size = static_cast<std::streamsize>(file.tellg());
+    require(size > 0, std::string("Model file is empty: ") + path);
+    std::vector<char> data(static_cast<size_t>(size));
+    file.seekg(0);
+    require(static_cast<bool>(file.read(data.data(), size)), std::string("Cannot read model file: ") + path);
+    return data;
+}
+// Accelerated providers tried by "auto", most specific first. TensorRT is left
+// out because building its engines can take minutes; request it explicitly.
+static const std::vector<std::string> &auto_order() {
+    static const std::vector<std::string> order{
+        "QNNExecutionProvider",    "VitisAIExecutionProvider", "OpenVINOExecutionProvider",
+        "CUDAExecutionProvider",   "DmlExecutionProvider",     "CoreMLExecutionProvider",
+        "MIGraphXExecutionProvider"};
+    return order;
+}
+// Providers appended through the generic ONNX Runtime registration API.
+static bool generic_provider(const std::string &provider) {
+    static const std::vector<std::string> names{
+        "OpenVINOExecutionProvider", "QNNExecutionProvider",  "VitisAIExecutionProvider",
+        "CoreMLExecutionProvider",   "XnnpackExecutionProvider", "WebGpuExecutionProvider"};
+    return std::find(names.begin(), names.end(), provider) != names.end();
+}
+// DirectML is appended through its provider API, looked up at run time so the
+// SDK builds against any ONNX Runtime package without DirectML headers.
+static void append_directml(Ort::SessionOptions &opts, int device_id) {
+    struct DmlApi {
+        OrtStatus *(ORT_API_CALL *append)(OrtSessionOptions *, int);
+    };
+    const void *api = nullptr;
+    Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi("DML", ORT_API_VERSION, &api));
+    require(api != nullptr, "DirectML provider API is unavailable");
+    Ort::ThrowOnError(static_cast<const DmlApi *>(api)->append(opts, device_id));
+}
+static std::unordered_map<std::string, std::string> provider_options(const json &config,
+                                                                     const std::string &provider) {
+    std::unordered_map<std::string, std::string> values;
+    auto all = config.value("provider_options", json::object());
+    require(all.is_object(), "provider_options must be an object");
+    auto own = all.value(provider, json::object());
+    require(own.is_object(), "provider_options entries must be objects");
+    for (auto &[key, value] : own.items())
+        values[key] = value.is_string() ? value.get<std::string>() : value.dump();
+    if (provider == "QNNExecutionProvider" && !values.count("backend_path"))
+#if defined(_WIN32)
+        values["backend_path"] = "QnnHtp.dll";
+#else
+        values["backend_path"] = "libQnnHtp.so";
+#endif
+    return values;
+}
+static std::unique_ptr<Ort::Session> open_session(const json &config, const char *path,
+                                                  const std::vector<std::string> &providers, bool allow_cpu) {
+    environment(); // Providers log while being appended, so the environment must exist first.
     Ort::SessionOptions opts;
-    bool allow_cpu = config.value("allow_cpu_fallback", true);
     if (!allow_cpu)
         opts.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    std::string cache = config.value("engine_cache_path", std::string());
     for (auto &provider : providers) {
-        require(std::find(available.begin(), available.end(), provider) != available.end(),
-                "Unavailable provider: " + provider);
         if (provider == "CPUExecutionProvider")
             require(allow_cpu, "CPU provider conflicts with disabled fallback");
         else if (provider == "CUDAExecutionProvider") {
@@ -95,14 +158,94 @@ static void load(ci_engine &e, const char *path, const char *options) {
             trt.trt_max_partition_iterations = 1000;
             trt.trt_min_subgraph_size = 1;
             trt.trt_fp16_enable = config.value("fp16", false);
-            std::string cache = config.value("engine_cache_path", std::string());
             trt.trt_engine_cache_enable = !cache.empty();
             trt.trt_engine_cache_path = cache.c_str();
             opts.AppendExecutionProvider_TensorRT(trt);
-        } else
+        } else if (provider == "DmlExecutionProvider") {
+            // DirectML does not support memory patterns or parallel execution.
+            opts.DisableMemPattern();
+            opts.SetExecutionMode(ORT_SEQUENTIAL);
+            append_directml(opts, config.value("device_id", 0));
+        } else if (generic_provider(provider))
+            opts.AppendExecutionProvider(provider, provider_options(config, provider));
+        else
             throw std::runtime_error("Provider not yet supported by native SDK: " + provider);
     }
-    e.session = std::make_unique<Ort::Session>(environment(), std::filesystem::u8path(path).c_str(), opts);
+    auto model = read_model(path);
+    return std::make_unique<Ort::Session>(environment(), model.data(), model.size(), opts);
+}
+// A declared signature matches the session when names, dtypes and ranks agree and
+// every fixed dimension is equal. A symbolic or unknown declared dimension accepts
+// any value: ONNX Runtime may resolve it to a constant through shape inference.
+static bool compatible(const json &declared, const json &actual) {
+    if (!declared.is_array() || declared.size() != actual.size())
+        return false;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        auto &d = declared[i], &a = actual[i];
+        if (!d.is_object() || d.value("name", json()) != a["name"] || d.value("dtype", json()) != a["dtype"])
+            return false;
+        auto shape = d.value("shape", json());
+        if (!shape.is_array() || shape.size() != a["shape"].size())
+            return false;
+        for (size_t k = 0; k < shape.size(); ++k)
+            if (shape[k].is_number_integer() && shape[k] != a["shape"][k])
+                return false;
+    }
+    return true;
+}
+static void load(ci_engine &e, const char *path, const char *options) {
+    auto config = json::parse(options ? options : "{}");
+    require(config.is_object(), "Options must be a JSON object");
+    auto available = Ort::GetAvailableProviders();
+    bool allow_cpu = config.value("allow_cpu_fallback", true);
+    json requested = config.value("providers", json("auto"));
+    std::vector<std::vector<std::string>> attempts;
+    std::string selection;
+    std::vector<std::string> failures;
+    if (requested.is_string()) {
+        require(requested == "auto", "providers must be \"auto\" or a list of provider names");
+        selection = "auto";
+        // One accelerator at a time with CPU for unsupported nodes, then CPU alone.
+        for (auto &provider : auto_order())
+            if (std::find(available.begin(), available.end(), provider) != available.end())
+                attempts.push_back(allow_cpu ? std::vector<std::string>{provider, "CPUExecutionProvider"}
+                                             : std::vector<std::string>{provider});
+        if (allow_cpu)
+            attempts.push_back({"CPUExecutionProvider"});
+        require(!attempts.empty(), "No accelerated provider is available and CPU fallback is disabled");
+    } else {
+        require(requested.is_array() && !requested.empty(), "At least one execution provider is required");
+        selection = "explicit";
+        std::vector<std::string> list;
+        for (auto &item : requested) {
+            require(item.is_string(), "Provider names must be strings");
+            auto provider = item.get<std::string>();
+            require(std::find(available.begin(), available.end(), provider) != available.end(),
+                    "Unavailable provider: " + provider);
+            list.push_back(provider);
+        }
+        attempts.push_back(list);
+    }
+    for (auto &providers : attempts) {
+        try {
+            e.session = open_session(config, path, providers, allow_cpu);
+            e.providers = providers;
+            break;
+        } catch (const std::exception &ex) {
+            // Explicit requests fail loudly; auto moves on to the next device.
+            if (selection == "explicit")
+                throw;
+            failures.push_back(providers.front() + ": " + ex.what());
+        }
+    }
+    if (!e.session) {
+        std::string message = "No execution provider could load the model";
+        for (auto &f : failures)
+            message += "; " + f;
+        throw std::runtime_error(message);
+    }
+    e.provider_selection = selection;
+    e.provider_failures = failures;
     Ort::AllocatorWithDefaultOptions allocator;
     auto meta = e.session->GetModelMetadata();
     e.metadata = json::object();
@@ -125,7 +268,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
         require(!e.metadata.contains("dataset_type") || e.metadata["dataset_type"] == e.task,
                 "Task metadata mismatch");
         require(c.value("image_layout", "") == "NCHW", "Only NCHW is supported");
-        require(c.at("inputs") == ins && c.at("outputs") == outs, "ONNX signature mismatch");
+        require(compatible(c.at("inputs"), ins) && compatible(c.at("outputs"), outs), "ONNX signature mismatch");
     } else
         require(e.task == "classification" || e.task.empty(), "Detection/segmentation require a v1 contract");
     if (e.task.empty())
@@ -210,8 +353,27 @@ static void load(ci_engine &e, const char *path, const char *options) {
         auto nms = e.contract.value("nms", std::string());
         require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
     } else {
-        require(e.outputs == std::vector<std::string>{"output"} && outs[0]["dtype"] == "float",
-                "Unsupported output");
+        // Optional declared extension: per-class activation maps [B,C,h,w] next to classification logits.
+        // An output is never interpreted unless the contract declares it.
+        auto extensions = e.contract.is_null() ? json::object() : e.contract.value("extensions", json::object());
+        require(extensions.is_object(), "Invalid contract extensions");
+        std::vector<std::string> expected{"output"};
+        if (e.task == "classification" && extensions.contains("class_activation_map")) {
+            auto cam = extensions["class_activation_map"];
+            require(cam.is_object() && cam.value("output", json()).is_string() &&
+                        cam.value("layout", std::string()) == "NCHW" && cam.value("class_axis", json()) == 1 &&
+                        cam.value("values", std::string()) == "non_negative_unnormalized",
+                    "Unsupported class activation map");
+            e.activation_output = cam["output"].get<std::string>();
+            require(!e.activation_output.empty() && e.activation_output != "output",
+                    "Invalid class activation map output");
+            expected.push_back(e.activation_output);
+        }
+        require(e.outputs == expected && outs[0]["dtype"] == "float", "Unsupported output");
+        if (!e.activation_output.empty()) {
+            auto shape = e.session->GetOutputTypeInfo(1).GetTensorTypeAndShapeInfo().GetShape();
+            require(outs[1]["dtype"] == "float" && shape.size() == 4, "Unsupported class activation map shape");
+        }
         require(e.contract.is_null() || semantics == json({{"output", "logits"}, {"class_axis", 1}}),
                 "Expected class logits");
         auto shape = e.session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
@@ -224,6 +386,18 @@ static void load(ci_engine &e, const char *path, const char *options) {
                      policy.value("background_mode", "") == "explicit") &&
                     policy.value("ignore_index", 0) == 255,
                 "Unsupported mask policy");
+    auto extensions = e.contract.is_null() ? json() : e.contract.value("extensions", json());
+    auto tiling = extensions.is_object() ? extensions.value("tiling", json()) : json();
+    if (!tiling.is_null()) {
+        require(tiling.is_object() && (e.task == "detection" || e.task == "segmentation"),
+                "Invalid tiling extension");
+        for (auto key : {"tile_width", "tile_height"}) {
+            require(tiling.contains(key) && tiling[key].is_number_integer() && tiling[key].get<int64_t>() >= 1 &&
+                        tiling[key].get<int64_t>() <= 32768,
+                    "Invalid tiling extension");
+            (std::string(key) == "tile_width" ? e.tile_width : e.tile_height) = tiling[key].get<int>();
+        }
+    }
     e.classes = e.metadata.value("idx_to_class", json::object());
     require(e.classes.is_object(), "Invalid class mapping");
     e.info = json({{"task", e.task},
@@ -232,7 +406,10 @@ static void load(ci_engine &e, const char *path, const char *options) {
                    {"contract", e.contract},
                    {"classes", e.classes},
                    {"parameter_names", e.metadata.value("parameter_names", json::array())},
-                   {"configured_providers", providers},
+                   {"configured_providers", e.providers},
+                   {"providers", e.providers},
+                   {"provider_selection", e.provider_selection},
+                   {"provider_failures", e.provider_failures},
                    {"allow_cpu_fallback", allow_cpu},
                    {"onnxruntime_version", Ort::GetVersionString()}})
                  .dump();
@@ -308,19 +485,175 @@ static std::vector<float> preprocess(ci_engine &e, const uint8_t *src, int w, in
 static std::string label(ci_engine &e, int64_t id) {
     return e.classes.value(std::to_string(id), std::string("unknown"));
 }
-static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
-                                      size_t stride, int format, const float *params, size_t count,
-                                      float threshold) {
-    require(pixels && w > 0 && h > 0 && w <= 32768 && h <= 32768 && format >= 0 && format <= 2,
-            "Invalid image buffer/format");
-    size_t row = product(w, format == 2 ? 1 : 3), offset = product(h - 1, stride);
-    require(stride >= row && offset <= bytes && row <= bytes - offset, "Image buffer too small");
-    require((!e.has_params || count == static_cast<size_t>(e.param_dim)) && (!count || params),
-            "Parameter count mismatch");
-    for (size_t i = 0; i < count; ++i)
-        require(std::isfinite(params[i]), "Non-finite parameter");
-    require(std::isfinite(threshold) && threshold >= 0 && threshold <= 1, "Threshold must be in [0,1]");
-    auto tensor = preprocess(e, pixels, w, h, stride, format);
+// Activation map of one class, scaled by its own maximum to 0..1. Covers the whole input image
+// (stretch resize), so callers can draw it over the original image at any resolution.
+static json activation_map(ci_result &result, const Ort::Value &value, int64_t id, int64_t classes) {
+    auto shape = value.GetTensorTypeAndShapeInfo().GetShape();
+    require(shape.size() == 4 && shape[0] == 1 && shape[1] == classes && shape[2] > 0 && shape[3] > 0 &&
+                shape[2] <= 32768 && shape[3] <= 32768,
+            "Invalid class activation map shape");
+    size_t plane = product(static_cast<size_t>(shape[2]), static_cast<size_t>(shape[3]));
+    auto source = value.GetTensorData<float>() + static_cast<size_t>(id) * plane;
+    result.activation.assign(plane, 0.0f);
+    float peak = 0;
+    for (size_t i = 0; i < plane; ++i) {
+        require(std::isfinite(source[i]), "Non-finite class activation map");
+        result.activation[i] = std::max(source[i], 0.0f);
+        peak = std::max(peak, result.activation[i]);
+    }
+    if (peak > 0)
+        for (auto &v : result.activation)
+            v /= peak;
+    result.activation_width = static_cast<int32_t>(shape[3]);
+    result.activation_height = static_cast<int32_t>(shape[2]);
+    return {{"class_id", id}, {"width", shape[3]}, {"height", shape[2]}};
+}
+struct Tiling {
+    bool enabled = false;
+    int tile_width = 0, tile_height = 0;
+    double overlap = 0.2;
+    bool include_full_image = false;
+};
+struct RunOptions {
+    float threshold = 0.25f;
+    Tiling tiling;
+    bool ios = true;
+    double merge_threshold = 0.5;
+    size_t max_detections = 0;
+    bool sorted = false;
+    int64_t activation_class = -1;  // -1: the top class
+};
+static void only_keys(const json &object, std::initializer_list<const char *> allowed, const std::string &where) {
+    require(object.is_object(), where + " must be an object");
+    for (auto &item : object.items())
+        require(std::any_of(allowed.begin(), allowed.end(), [&](const char *k) { return item.key() == k; }),
+                "Unknown option: " + where + "." + item.key());
+}
+static RunOptions parse_options(const ci_engine &e, const char *text) {
+    RunOptions o;
+    o.sorted = true;
+    auto config = json::parse(text && *text ? text : "{}");
+    only_keys(config, {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class"},
+              "options");
+    if (config.contains("activation_map_class")) {
+        require(e.task == "classification" && !e.activation_output.empty(),
+                "activation_map_class requires a model with class activation maps");
+        require(config["activation_map_class"].is_number_integer() && config["activation_map_class"].get<int64_t>() >= 0,
+                "activation_map_class must be a non-negative integer");
+        o.activation_class = config["activation_map_class"].get<int64_t>();
+    }
+    if (config.contains("confidence_threshold")) {
+        require(config["confidence_threshold"].is_number(), "confidence_threshold must be a number");
+        o.threshold = config["confidence_threshold"].get<float>();
+    }
+    if (config.contains("max_detections")) {
+        require(config["max_detections"].is_number_integer() && config["max_detections"].get<int64_t>() >= 0,
+                "max_detections must be a non-negative integer");
+        o.max_detections = config["max_detections"].get<size_t>();
+    }
+    auto tiling = config.value("tiling", json());
+    if (!tiling.is_null()) {
+        only_keys(tiling, {"tile_width", "tile_height", "overlap", "include_full_image"}, "tiling");
+        require(e.task == "detection" || e.task == "segmentation",
+                "Tiling applies only to detection and segmentation");
+        auto &t = o.tiling;
+        t.enabled = true;
+        t.tile_width = e.tile_width ? e.tile_width : static_cast<int>(e.image_shape[3]);
+        t.tile_height = e.tile_height ? e.tile_height : static_cast<int>(e.image_shape[2]);
+        t.include_full_image = e.task == "detection";
+        for (auto key : {"tile_width", "tile_height"})
+            if (tiling.contains(key)) {
+                require(tiling[key].is_number_integer() && tiling[key].get<int64_t>() >= 1 &&
+                            tiling[key].get<int64_t>() <= 32768,
+                        std::string(key) + " must be an integer in [1,32768]");
+                (std::string(key) == "tile_width" ? t.tile_width : t.tile_height) = tiling[key].get<int>();
+            }
+        if (tiling.contains("overlap")) {
+            require(tiling["overlap"].is_number(), "overlap must be a number");
+            t.overlap = tiling["overlap"].get<double>();
+        }
+        require(std::isfinite(t.overlap) && t.overlap >= 0 && t.overlap <= 0.9, "overlap must be in [0,0.9]");
+        if (tiling.contains("include_full_image")) {
+            require(tiling["include_full_image"].is_boolean(), "include_full_image must be a boolean");
+            t.include_full_image = tiling["include_full_image"].get<bool>();
+        }
+    }
+    auto merge = config.value("merge", json());
+    if (!merge.is_null()) {
+        only_keys(merge, {"metric", "threshold"}, "merge");
+        auto metric = merge.value("metric", std::string("ios"));
+        require(metric == "ios" || metric == "iou", "merge.metric must be ios or iou");
+        o.ios = metric == "ios";
+        if (merge.contains("threshold")) {
+            require(merge["threshold"].is_number(), "merge.threshold must be a number");
+            o.merge_threshold = merge["threshold"].get<double>();
+        }
+        require(std::isfinite(o.merge_threshold) && o.merge_threshold > 0 && o.merge_threshold <= 1,
+                "merge.threshold must be in (0,1]");
+    }
+    return o;
+}
+// Overlapping windows; the last window is aligned to the far edge so every pixel is covered.
+static std::vector<int> window_starts(int length, int tile, double overlap) {
+    if (length <= tile)
+        return {0};
+    int step = std::max(1, static_cast<int>(std::lround(tile * (1.0 - overlap))));
+    std::vector<int> starts;
+    for (int s = 0; s + tile < length; s += step)
+        starts.push_back(s);
+    starts.push_back(length - tile);
+    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+    return starts;
+}
+struct Region {
+    int x, y, w, h;
+};
+static std::vector<Region> regions_for(const RunOptions &o, int w, int h) {
+    if (!o.tiling.enabled)
+        return {{0, 0, w, h}};
+    int tw = std::min(o.tiling.tile_width, w), th = std::min(o.tiling.tile_height, h);
+    std::vector<Region> regions;
+    for (int y : window_starts(h, th, o.tiling.overlap))
+        for (int x : window_starts(w, tw, o.tiling.overlap))
+            regions.push_back({x, y, tw, th});
+    bool whole = regions.size() == 1 && regions[0].w == w && regions[0].h == h;
+    if (o.tiling.include_full_image && !whole)
+        regions.push_back({0, 0, w, h});
+    require(regions.size() <= 4096, "Too many tiles; increase tile size or reduce overlap");
+    return regions;
+}
+struct Detection {
+    int64_t id;
+    float score;
+    std::array<double, 4> box;
+};
+static double overlap_ratio(const Detection &a, const Detection &b, bool ios) {
+    double iw = std::min(a.box[2], b.box[2]) - std::max(a.box[0], b.box[0]);
+    double ih = std::min(a.box[3], b.box[3]) - std::max(a.box[1], b.box[1]);
+    if (iw <= 0 || ih <= 0)
+        return 0;
+    double inter = iw * ih;
+    double aa = (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]), ab = (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
+    double denominator = ios ? std::min(aa, ab) : aa + ab - inter;
+    return denominator > 0 ? inter / denominator : 0;
+}
+// Class-wise greedy suppression in confidence order.
+static std::vector<Detection> suppress(std::vector<Detection> items, bool ios, double threshold) {
+    std::stable_sort(items.begin(), items.end(),
+                     [](const Detection &a, const Detection &b) { return a.score > b.score; });
+    std::vector<Detection> kept;
+    for (auto &item : items) {
+        bool duplicate = std::any_of(kept.begin(), kept.end(), [&](const Detection &k) {
+            return k.id == item.id && overlap_ratio(k, item, ios) > threshold;
+        });
+        if (!duplicate)
+            kept.push_back(item);
+    }
+    return kept;
+}
+static std::vector<Ort::Value> infer(ci_engine &e, const uint8_t *src, int w, int h, size_t stride, int format,
+                                     const float *params, size_t count) {
+    auto tensor = preprocess(e, src, w, h, stride, format);
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     std::vector<Ort::Value> values;
     std::vector<const char *> names, output_names;
@@ -337,11 +670,58 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
     }
     for (auto &name : e.outputs)
         output_names.push_back(name.c_str());
-    auto output = e.session->Run(Ort::RunOptions{nullptr}, names.data(), values.data(), values.size(),
-                                 output_names.data(), output_names.size());
+    return e.session->Run(Ort::RunOptions{nullptr}, names.data(), values.data(), values.size(),
+                          output_names.data(), output_names.size());
+}
+static void detections(ci_engine &e, std::vector<Ort::Value> &output, const Region &r, float threshold,
+                       std::vector<Detection> &found) {
+    auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
+    require((shape.size() == 2 && shape[1] == 4) || (shape.size() == 3 && shape[0] == 1 && shape[2] == 4),
+            "Invalid boxes shape");
+    size_t n = static_cast<size_t>(shape[shape.size() - 2]);
+    auto expected = shape.size() == 2 ? std::vector<int64_t>{static_cast<int64_t>(n)}
+                                      : std::vector<int64_t>{1, static_cast<int64_t>(n)};
+    require(output[1].GetTensorTypeAndShapeInfo().GetShape() == expected &&
+                output[2].GetTensorTypeAndShapeInfo().GetShape() == expected,
+            "Detection output shape mismatch");
+    auto boxes = output[0].GetTensorData<float>();
+    auto labels = output[1].GetTensorData<int64_t>();
+    auto scores = output[2].GetTensorData<float>();
+    for (size_t i = 0; i < n; ++i) {
+        require(std::isfinite(scores[i]), "Non-finite score");
+        require(scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0, "Invalid detection result");
+        for (int c = 0; c < 4; ++c)
+            require(std::isfinite(boxes[i * 4 + c]), "Non-finite box");
+        if (scores[i] < threshold)
+            continue;
+        Detection d{labels[i], scores[i], {}};
+        for (int c = 0; c < 4; ++c) {
+            double limit = c % 2 ? r.h : r.w;
+            double size = static_cast<double>(c % 2 ? e.image_shape[2] : e.image_shape[3]);
+            d.box[c] = std::clamp(boxes[i * 4 + c] * limit / size, 0.0, limit) + (c % 2 ? r.y : r.x);
+        }
+        found.push_back(d);
+    }
+}
+static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
+                                      size_t stride, int format, const float *params, size_t count,
+                                      const RunOptions &options) {
+    require(pixels && w > 0 && h > 0 && w <= 32768 && h <= 32768 && format >= 0 && format <= 2,
+            "Invalid image buffer/format");
+    int channels = format == 2 ? 1 : 3;
+    size_t row = product(w, channels), offset = product(h - 1, stride);
+    require(stride >= row && offset <= bytes && row <= bytes - offset, "Image buffer too small");
+    require((!e.has_params || count == static_cast<size_t>(e.param_dim)) && (!count || params),
+            "Parameter count mismatch");
+    for (size_t i = 0; i < count; ++i)
+        require(std::isfinite(params[i]), "Non-finite parameter");
+    float threshold = options.threshold;
+    require(std::isfinite(threshold) && threshold >= 0 && threshold <= 1, "Threshold must be in [0,1]");
+    auto regions = regions_for(options, w, h);
     auto result = std::make_unique<ci_result>();
     json data = {{"task", e.task}};
     if (e.task == "classification") {
+        auto output = infer(e, pixels, w, h, stride, format, params, count);
         auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
         require(shape.size() == 2 && shape[0] == 1 && shape[1] > 0, "Invalid classification output shape");
         auto p = output[0].GetTensorData<float>();
@@ -350,77 +730,125 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
             require(std::isfinite(p[i]), "Non-finite logits");
         auto best = std::max_element(p, p + n);
         double sum = 0;
+        std::vector<double> probs(n);
         for (size_t i = 0; i < n; ++i)
-            sum += std::exp(double(p[i] - *best));
-        int64_t id = best - p;
-        data["results"] =
-            json::array({{{"class_id", id}, {"label", label(e, id)}, {"confidence", 1.0 / sum}}});
-    } else if (e.task == "detection") {
-        auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
-        require((shape.size() == 2 && shape[1] == 4) || (shape.size() == 3 && shape[0] == 1 && shape[2] == 4),
-                "Invalid boxes shape");
-        size_t n = static_cast<size_t>(shape[shape.size() - 2]);
-        auto expected = shape.size() == 2 ? std::vector<int64_t>{static_cast<int64_t>(n)}
-                                          : std::vector<int64_t>{1, static_cast<int64_t>(n)};
-        require(output[1].GetTensorTypeAndShapeInfo().GetShape() == expected &&
-                    output[2].GetTensorTypeAndShapeInfo().GetShape() == expected,
-                "Detection output shape mismatch");
-        auto boxes = output[0].GetTensorData<float>();
-        auto labels = output[1].GetTensorData<int64_t>();
-        auto scores = output[2].GetTensorData<float>();
-        data["detections"] = json::array();
-        for (size_t i = 0; i < n; ++i) {
-            require(std::isfinite(scores[i]) && scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0,
-                    "Invalid detection result");
-            for (int c = 0; c < 4; ++c)
-                require(std::isfinite(boxes[i * 4 + c]), "Non-finite box");
-            if (scores[i] < threshold)
-                continue;
-            json box = json::array();
-            for (int c = 0; c < 4; ++c) {
-                double limit = c % 2 ? h : w;
-                double size = static_cast<double>(c % 2 ? e.image_shape[2] : e.image_shape[3]);
-                box.push_back(std::clamp(boxes[i * 4 + c] * limit / size, 0.0, limit));
-            }
-            data["detections"].push_back({{"class_id", labels[i]},
-                                          {"label", label(e, labels[i])},
-                                          {"confidence", scores[i]},
-                                          {"box", box}});
+            sum += probs[i] = std::exp(double(p[i] - *best));
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i)
+            order[i] = i;
+        // All classes, highest confidence first; ties keep class order.
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return probs[a] > probs[b]; });
+        data["results"] = json::array();
+        for (size_t i : order) {
+            auto id = static_cast<int64_t>(i);
+            data["results"].push_back({{"class_id", id}, {"label", label(e, id)}, {"confidence", probs[i] / sum}});
         }
+        if (!e.activation_output.empty()) {
+            int64_t id = options.activation_class >= 0 ? options.activation_class : best - p;
+            require(id < static_cast<int64_t>(n), "activation_map_class out of range");
+            data["activation_map"] = activation_map(*result, output[1], id, static_cast<int64_t>(n));
+        }
+    } else if (e.task == "detection") {
+        std::vector<Detection> found;
+        for (auto &r : regions) {
+            auto output = infer(e, pixels + size_t(r.y) * stride + size_t(r.x) * channels, r.w, r.h, stride,
+                                format, params, count);
+            detections(e, output, r, threshold, found);
+        }
+        if (regions.size() > 1)
+            found = suppress(std::move(found), options.ios, options.merge_threshold);
+        else if (options.sorted)
+            std::stable_sort(found.begin(), found.end(),
+                             [](const Detection &a, const Detection &b) { return a.score > b.score; });
+        if (options.max_detections && found.size() > options.max_detections)
+            found.resize(options.max_detections);
+        data["detections"] = json::array();
+        for (auto &d : found)
+            data["detections"].push_back({{"class_id", d.id},
+                                          {"label", label(e, d.id)},
+                                          {"confidence", d.score},
+                                          {"box", d.box}});
         data["coordinate_space"] = "original_image_pixels";
     } else {
-        auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
-        require(shape.size() == 4 && shape[0] == 1 && shape[1] > 0 && shape[1] <= INT32_MAX && shape[2] > 0 &&
-                    shape[3] > 0,
-                "Invalid segmentation shape");
-        auto logits = output[0].GetTensorData<float>();
-        size_t plane = product(static_cast<size_t>(shape[2]), static_cast<size_t>(shape[3]));
-        std::vector<int32_t> mask(plane);
-        for (size_t i = 0; i < plane; ++i) {
-            float best = -std::numeric_limits<float>::infinity();
-            for (int64_t c = 0; c < shape[1]; ++c) {
-                float v = logits[c * plane + i];
-                require(std::isfinite(v), "Non-finite logits");
-                if (v > best) {
-                    best = v;
-                    mask[i] = static_cast<int32_t>(c);
+        size_t pixels_out = product(w, h);
+        int64_t classes = 0;
+        // Per-class probability sums are only needed when windows overlap.
+        std::vector<float> sums;
+        std::vector<uint16_t> hits;
+        result->mask.resize(pixels_out);
+        result->confidence.resize(pixels_out);
+        for (auto &r : regions) {
+            auto output = infer(e, pixels + size_t(r.y) * stride + size_t(r.x) * channels, r.w, r.h, stride,
+                                format, params, count);
+            auto shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
+            require(shape.size() == 4 && shape[0] == 1 && shape[1] > 0 && shape[1] <= INT32_MAX &&
+                        shape[2] > 0 && shape[3] > 0,
+                    "Invalid segmentation shape");
+            require(!classes || classes == shape[1], "Segmentation class count changed between tiles");
+            classes = shape[1];
+            auto logits = output[0].GetTensorData<float>();
+            size_t plane = product(static_cast<size_t>(shape[2]), static_cast<size_t>(shape[3]));
+            std::vector<int32_t> mask(plane);
+            std::vector<float> probability(regions.size() > 1 ? product(plane, size_t(classes)) : 0);
+            std::vector<float> confidence(plane);
+            for (size_t i = 0; i < plane; ++i) {
+                float best = -std::numeric_limits<float>::infinity();
+                for (int64_t c = 0; c < classes; ++c) {
+                    float v = logits[c * plane + i];
+                    require(std::isfinite(v), "Non-finite logits");
+                    if (v > best) {
+                        best = v;
+                        mask[i] = static_cast<int32_t>(c);
+                    }
                 }
+                double sum = 0;
+                for (int64_t c = 0; c < classes; ++c)
+                    sum += std::exp(double(logits[c * plane + i] - best));
+                confidence[i] = static_cast<float>(1.0 / sum);
+                if (!probability.empty())
+                    for (int64_t c = 0; c < classes; ++c)
+                        probability[c * plane + i] = static_cast<float>(std::exp(double(logits[c * plane + i] - best)) / sum);
             }
+            if (regions.size() > 1 && sums.empty()) {
+                require(product(pixels_out, size_t(classes)) <= (size_t(1) << 28),
+                        "Image too large for tiled segmentation");
+                sums.assign(product(pixels_out, size_t(classes)), 0.0f);
+                hits.assign(pixels_out, 0);
+            }
+            for (int y = 0; y < r.h; ++y)
+                for (int x = 0; x < r.w; ++x) {
+                    size_t sy = std::min<size_t>(
+                        shape[2] - 1, static_cast<size_t>(((2 * int64_t(y) + 1) * shape[2]) / (2 * r.h)));
+                    size_t sx = std::min<size_t>(
+                        shape[3] - 1, static_cast<size_t>(((2 * int64_t(x) + 1) * shape[3]) / (2 * r.w)));
+                    size_t source = sy * shape[3] + sx, target = size_t(r.y + y) * w + (r.x + x);
+                    if (sums.empty()) {
+                        result->mask[target] = mask[source];
+                        result->confidence[target] = confidence[source];
+                    } else {
+                        for (int64_t c = 0; c < classes; ++c)
+                            sums[c * pixels_out + target] += probability[c * plane + source];
+                        ++hits[target];
+                    }
+                }
         }
-        result->mask.resize(product(w, h));
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                size_t sy = std::min<size_t>(
-                    shape[2] - 1, static_cast<size_t>(((2 * int64_t(y) + 1) * shape[2]) / (2 * h)));
-                size_t sx = std::min<size_t>(
-                    shape[3] - 1, static_cast<size_t>(((2 * int64_t(x) + 1) * shape[3]) / (2 * w)));
-                result->mask[size_t(y) * w + x] = mask[sy * shape[3] + sx];
+        if (!sums.empty())
+            for (size_t i = 0; i < pixels_out; ++i) {
+                float best = -1;
+                for (int64_t c = 0; c < classes; ++c)
+                    if (sums[c * pixels_out + i] > best) {
+                        best = sums[c * pixels_out + i];
+                        result->mask[i] = static_cast<int32_t>(c);
+                    }
+                result->confidence[i] = best / std::max<uint16_t>(hits[i], 1);
             }
         data["width"] = w;
         data["height"] = h;
         data["classes"] = e.classes;
         data["mask_policy"] = e.contract.value("mask_policy", json());
     }
+    if (options.tiling.enabled)
+        data["tiles"] = regions.size();
     result->text = data.dump();
     return result;
 }
@@ -464,7 +892,8 @@ int ci_read_metadata(const char *path, ci_result **out) {
         require(path && out, "Null metadata argument");
         Ort::SessionOptions opts;
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-        Ort::Session session(environment(), std::filesystem::u8path(path).c_str(), opts);
+        auto model = read_model(path);
+        Ort::Session session(environment(), model.data(), model.size(), opts);
         Ort::AllocatorWithDefaultOptions allocator;
         auto metadata = session.GetModelMetadata();
         json values = json::object();
@@ -494,7 +923,29 @@ int ci_run(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, int32_t
         last_error.clear();
         require(e && out, "Null run argument");
         std::lock_guard<std::mutex> lock(e->mutex);
-        *out = run(*e, pixels, bytes, w, h, stride, format, params, count, threshold).release();
+        RunOptions options;
+        options.threshold = threshold;
+        *out = run(*e, pixels, bytes, w, h, stride, format, params, count, options).release();
+        return 0;
+    } catch (const std::exception &ex) {
+        last_error = ex.what();
+        return 1;
+    } catch (...) {
+        last_error = "Unknown native error";
+        return 1;
+    }
+}
+int ci_run_with_options(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, int32_t h, size_t stride,
+                        int32_t format, const float *params, size_t count, const char *options_json,
+                        ci_result **out) {
+    if (out)
+        *out = nullptr;
+    try {
+        last_error.clear();
+        require(e && out, "Null run argument");
+        std::lock_guard<std::mutex> lock(e->mutex);
+        auto options = parse_options(*e, options_json);
+        *out = run(*e, pixels, bytes, w, h, stride, format, params, count, options).release();
         return 0;
     } catch (const std::exception &ex) {
         last_error = ex.what();
@@ -509,5 +960,18 @@ const int32_t *ci_result_mask(const ci_result *r, size_t *count) {
     if (count)
         *count = r ? r->mask.size() : 0;
     return r && !r->mask.empty() ? r->mask.data() : nullptr;
+}
+const float *ci_result_confidence(const ci_result *r, size_t *count) {
+    if (count)
+        *count = r ? r->confidence.size() : 0;
+    return r && !r->confidence.empty() ? r->confidence.data() : nullptr;
+}
+const float *ci_result_activation_map(const ci_result *r, int32_t *width, int32_t *height) {
+    bool present = r && !r->activation.empty();
+    if (width)
+        *width = present ? r->activation_width : 0;
+    if (height)
+        *height = present ? r->activation_height : 0;
+    return present ? r->activation.data() : nullptr;
 }
 void ci_result_destroy(ci_result *r) { delete r; }

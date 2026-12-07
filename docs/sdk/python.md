@@ -1,10 +1,10 @@
 # Python
 
-Python 3.10以降。対象OSの配布wheelにネイティブランタイムが含まれます。
-以下はローカル配布物を使用する例です。
+Python 3.10以降・Windows x64 / Linux x64（glibc 2.28以降）。PyPIからインストールできます。
+ネイティブランタイムはパッケージに含まれます。
 
 ```sh
-python -m pip install ./cureco_inference_core-0.2.0-py3-none-win_amd64.whl
+python -m pip install --upgrade cureco-inference-core
 python examples/python/minimal/infer.py model.onnx image.png
 ```
 
@@ -19,12 +19,66 @@ with CurecoInference() as engine:
     print(result)
 ```
 
-分類はラベル・信頼度のリスト、検出は検出結果リスト、
+分類は全クラスのclass_id・ラベル・信頼度を信頼度の高い順に並べたリスト（先頭が1位）、検出は検出結果リスト、
 セグメンテーションはmask（numpy.int32）などを含む辞書です。
 maskは入力画像解像度です。保存時にクラスIDを8bitへ無条件に縮めないでください。
+
+## 小さな対象を拾うタイル推論
+
+大きな画像を1回でモデル入力サイズへ縮めると、小さな対象が数ピクセルに潰れて見えなくなります。
+tilingを指定すると、画像を重なりのある窓に切って窓ごとに推論し、元画像座標へ戻して結合します。
+物体検出と領域分割で使えます。
+
+```python
+found = engine.inference(image, tiling={"tile_width": 640, "tile_height": 640, "overlap": 0.2})
+segments = engine.inference(image, tiling=True)  # 窓 = モデル入力サイズ
+```
+
+| キー | 既定 | 内容 |
+| --- | --- | --- |
+| tile_width / tile_height | 契約のextensions.tiling、無ければモデル入力サイズ | 窓の大きさ（元画像ピクセル） |
+| overlap | 0.2 | 隣の窓と重ねる割合（0〜0.9） |
+| include_full_image | 検出はTrue、領域分割はFalse | 画像全体での推論も加える（大きな対象の取りこぼし防止） |
+
+検出は窓の境目で重複した枠を、クラスごとに信頼度の高い順で1つにまとめます。
+merge={"metric": "ios", "threshold": 0.5}で基準を変えられます。
+iosは小さい方の枠に対する重なり、iouは和集合に対する重なりです。
+max_detectionsを指定すると信頼度の高い順に件数を絞ります。
+領域分割は窓が重なる画素でクラス確率を平均します。窓の数だけ推論するので処理時間は増えます。
+結果にはtilesに実行した窓の数が入ります。
+
+領域分割の結果にはconfidence（numpy.float32、maskと同じ形）が入り、各画素のmaskクラスの確率です。
+
+判定根拠マップを持つ分類モデルでは、先頭の結果にactivation_map（numpy.float32、形は(h, w)、0〜1で1が最も強い）が入ります。既定は最上位クラスのマップで、activation_map_class=クラスIDを指定するとそのクラスのマップになります。
+格子は入力画像全体を覆うので、画像サイズへ拡大して重ねます。持たないモデルではキーがありません。
+
+```python
+heat = result[0].get("activation_map")
+if heat is not None:
+    overlay = Image.fromarray((heat * 255).astype("uint8")).resize(image.size, Image.BILINEAR)
+```
 
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
 コンテキストマネージャーまたはclose()で解放します。同一エンジンの処理は直列化されます。
 CURECO_NATIVE_LIBRARYまたはlibrary_pathはカスタムビルド用の明示的な上書きであり、通常不要です。
 ライブラリ不足時に別の推論実装へフォールバックすることはありません。
+
+load_modelは既定でGPU/NPUを自動選択します（providers="auto"）。
+実際に使われた実行プロバイダはget_current_providers()で確認できます。
+特定のプロバイダに固定する場合はリストを渡します。
+
+```python
+engine.load_model("model.onnx")                                # 自動選択
+engine.load_model("model.onnx", ["CPUExecutionProvider"])      # CPUに固定
+engine.load_model("model.onnx", ["CUDAExecutionProvider", "CPUExecutionProvider"], device_id=1)
+```
+
+Linux x64のCUDA版はcureco-inference-core-gpuです。両方を同じ環境に入れないでください。
+
+```sh
+python -m pip install "cureco-inference-core-gpu[cuda]"   # CUDA/cuDNNもpipで導入
+python -m pip install cureco-inference-core-gpu           # CUDA/cuDNNが導入済みの環境
+```
+
+詳細は[実行プロバイダ](providers.md)を参照してください。

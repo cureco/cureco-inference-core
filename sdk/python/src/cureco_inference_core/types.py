@@ -20,9 +20,16 @@ class ModelOutputInfo(TypedDict):
     type: str
 
 
-class ClassificationResult(TypedDict):
+class _ClassificationFields(TypedDict):
+    class_id: int
     label: str
     confidence: float
+
+
+class ClassificationResult(_ClassificationFields, total=False):
+    # Top result only, when the model declares the class_activation_map extension:
+    # float32 (height, width) grid over the whole input image, 0..1 (1 = strongest).
+    activation_map: NDArray[np.float32]
 
 
 class DetectionResult(TypedDict):
@@ -39,6 +46,7 @@ class SegmentationResult(TypedDict):
     classes: dict[str, str]
     mask_policy: dict[str, Any] | None
     mask: NDArray[np.int32]
+    confidence: NDArray[np.float32]
 
 
 InferenceResult: TypeAlias = list[ClassificationResult] | list[DetectionResult] | SegmentationResult

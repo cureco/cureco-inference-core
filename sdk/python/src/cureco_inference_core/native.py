@@ -15,6 +15,35 @@ from PIL import Image
 from .types import InferenceResult
 
 
+# CUDA libraries that the ONNX Runtime CUDA provider opens, in dependency order.
+_CUDA_LIBRARIES = ('cudart', 'nvrtc', 'cublasLt', 'cublas', 'cufft', 'curand', 'cudnn')
+
+
+def _preload_cuda_libraries(runtime_dir):
+    """Make CUDA libraries from NVIDIA pip packages visible to a CUDA-enabled runtime.
+
+    System CUDA installations are found by the dynamic loader as usual. Packages
+    such as nvidia-cuda-runtime install under site-packages/nvidia/**/lib, which
+    is not on the loader path, so load them globally before the provider opens.
+    Missing libraries are ignored: the provider then reports the error, and
+    automatic provider selection falls back to the next device.
+    """
+    if not sys.platform.startswith('linux'):
+        return
+    if not any(p.name.startswith('libonnxruntime_providers_cuda') for p in Path(runtime_dir).iterdir()):
+        return
+    roots = [Path(p) / 'nvidia' for p in sys.path if p and (Path(p) / 'nvidia').is_dir()]
+    for name in _CUDA_LIBRARIES:
+        for root in roots:
+            found = sorted(root.glob(f'**/lib/lib{name}.so.*'), key=lambda p: len(p.name))
+            if found:
+                try:
+                    ct.CDLL(str(found[0]), mode=ct.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+
+
 class NativeInference:
     def __init__(self, library_path=None):
         path = library_path or os.environ.get('CURECO_NATIVE_LIBRARY')
@@ -30,6 +59,7 @@ class NativeInference:
         self._handle = ct.c_void_p()
         self._dll_directory = os.add_dll_directory(str(path.parent)) if os.name == 'nt' else None
         self.library_path = str(path)
+        _preload_cuda_libraries(path.parent)
         self._lib = ct.CDLL(self.library_path)
         lib = self._lib
         lib.ci_abi_version.restype = ct.c_uint32
@@ -51,6 +81,17 @@ class NativeInference:
         lib.ci_result_json.restype = ct.c_char_p
         lib.ci_result_mask.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
         lib.ci_result_mask.restype = ct.POINTER(ct.c_int32)
+        lib.ci_run_with_options.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_int32, ct.c_int32,
+                                            ct.c_size_t, ct.c_int32, ct.c_void_p, ct.c_size_t, ct.c_char_p,
+                                            ct.POINTER(ct.c_void_p)]
+        lib.ci_run_with_options.restype = ct.c_int
+        lib.ci_result_confidence.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
+        lib.ci_result_confidence.restype = ct.POINTER(ct.c_float)
+        # Optional since 0.3: older native libraries simply return no activation map.
+        self._has_activation_map = hasattr(lib, 'ci_result_activation_map')
+        if self._has_activation_map:
+            lib.ci_result_activation_map.argtypes = [ct.c_void_p, ct.POINTER(ct.c_int32), ct.POINTER(ct.c_int32)]
+            lib.ci_result_activation_map.restype = ct.POINTER(ct.c_float)
         lib.ci_result_destroy.argtypes = [ct.c_void_p]
         lib.ci_result_destroy.restype = None
         try:
@@ -75,14 +116,19 @@ class NativeInference:
         return json.loads(raw)
 
     def get_current_providers(self):
+        """Providers of the loaded session, in priority order (empty before loading)."""
         with self._lock:
-            return self.model_info['configured_providers'] if self._handle else []
+            return self.model_info['providers'] if self._handle else []
 
     def _check(self, status):
         if status:
             raise RuntimeError(self._lib.ci_last_error().decode('utf-8'))
 
     def load_model(self, model_path, providers=None, **options):
+        """Load a model. By default ("auto") the first available accelerator
+        (NPU, then GPU) is used with CPU for unsupported operators, falling back
+        to CPU alone when no accelerator can load the model. Pass a list of
+        provider names to require specific providers instead."""
         if providers is not None:
             options['providers'] = providers
         with self._lock:
@@ -103,11 +149,25 @@ class NativeInference:
     def model_type(self):
         return self.model_info['task']
 
-    def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB') -> InferenceResult:
-        with self._lock:
-            return self._inference(image, params, confidence_threshold=confidence_threshold, color=color)
+    def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
+                  tiling=None, merge=None, max_detections=None, activation_map_class=None) -> InferenceResult:
+        """Run one image.
 
-    def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB'):
+        tiling: None, True (model input size windows) or a dict with tile_width, tile_height,
+        overlap and include_full_image. Splits a large image into overlapping windows so small
+        objects keep their resolution; detections are merged, segmentation probabilities averaged.
+        merge: dict with metric ("ios" or "iou") and threshold for merging tiled detections.
+        max_detections: keep at most this many detections, highest confidence first.
+        activation_map_class: for classification models with activation maps, return the map of
+        this class id instead of the top class (results[0]['activation_map'] still holds it).
+        """
+        with self._lock:
+            return self._inference(image, params, confidence_threshold=confidence_threshold, color=color,
+                                   tiling=tiling, merge=merge, max_detections=max_detections,
+                                   activation_map_class=activation_map_class)
+
+    def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
+                   tiling=None, merge=None, max_detections=None, activation_map_class=None):
         if isinstance(image, Image.Image):
             array = np.asarray(image.convert('RGB'))
             color = 'RGB'
@@ -134,23 +194,52 @@ class NativeInference:
             if not self._handle:
                 raise RuntimeError('Model is not loaded')
             result = ct.c_void_p()
-            self._check(self._lib.ci_run(self._handle, array.ctypes.data, array.nbytes,
-                                       array.shape[1], array.shape[0], array.strides[0],
-                                       {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color],
-                                       values.ctypes.data, values.size, confidence_threshold, ct.byref(result)))
+            frame = (self._handle, array.ctypes.data, array.nbytes, array.shape[1], array.shape[0],
+                     array.strides[0], {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color], values.ctypes.data, values.size)
+            if tiling is None and merge is None and max_detections is None and activation_map_class is None:
+                self._check(self._lib.ci_run(*frame, confidence_threshold, ct.byref(result)))
+            else:
+                options = {'confidence_threshold': confidence_threshold}
+                if tiling is not None and tiling is not False:
+                    options['tiling'] = {} if tiling is True else dict(tiling)
+                if merge is not None:
+                    options['merge'] = dict(merge)
+                if max_detections is not None:
+                    options['max_detections'] = max_detections
+                if activation_map_class is not None:
+                    options['activation_map_class'] = int(activation_map_class)
+                self._check(self._lib.ci_run_with_options(*frame, json.dumps(options).encode('utf-8'),
+                                                          ct.byref(result)))
             try:
                 data = json.loads(self._lib.ci_result_json(result))
                 if data['task'] == 'classification':
                     # Python exposes task-specific owned result objects.
-                    return [{'label': item['label'], 'confidence': item['confidence']} for item in data['results']]
+                    items = [{'class_id': item['class_id'], 'label': item['label'],
+                              'confidence': item['confidence']} for item in data['results']]
+                    activation = self._activation_map(result) if 'activation_map' in data else None
+                    if activation is not None and items:
+                        items[0]['activation_map'] = activation
+                    return items
                 if data['task'] == 'detection':
                     return data['detections']
                 count = ct.c_size_t()
                 ptr = self._lib.ci_result_mask(result, ct.byref(count))
                 data['mask'] = np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(data['height'], data['width'])
+                ptr = self._lib.ci_result_confidence(result, ct.byref(count))
+                data['confidence'] = np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(data['height'], data['width'])
                 return data
             finally:
                 self._lib.ci_result_destroy(result)
+
+    def _activation_map(self, result):
+        """Activation map (top class, or activation_map_class) as an owned float32 array (height, width), 0..1."""
+        if not self._has_activation_map:
+            return None
+        width, height = ct.c_int32(), ct.c_int32()
+        ptr = self._lib.ci_result_activation_map(result, ct.byref(width), ct.byref(height))
+        if not ptr or width.value <= 0 or height.value <= 0:
+            return None
+        return np.ctypeslib.as_array(ptr, shape=(height.value * width.value,)).copy().reshape(height.value, width.value)
 
     def close(self):
         with self._lock:
