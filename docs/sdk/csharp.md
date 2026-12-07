@@ -34,7 +34,8 @@ Dataは所有されたJSON、Maskは入力画像解像度のint32配列です。
 領域分割ではConfidenceに画素ごとの信頼度（float）が入ります。
 判定根拠マップを持つ分類モデルでは、ActivationMap（行優先のfloat配列、0〜1）とActivationMapWidth・ActivationMapHeightが入ります。持たないモデルではnullです。
 補助入力はparametersで渡します。同一エンジンの推論・破棄は直列化されます。
-同じ大きさの複数画像は、InferBatch(images, width, height, stride, imageCount, imageStride)でまとめて推論できます。i番目の画像はimagesのi × imageStrideバイト目から始まります。Dataのimagesには、1枚ずつ推論したときのDataと同じ内容が画像ごとに入ります。Mask・Confidence・ActivationMapは全画像分を画像の順に並べた配列になります。
-特徴量モデル（features）ではFeaturesに特徴（行優先のfloat配列）が入り、形はDataのshapeです。
+同じ大きさの複数画像は、InferBatch(images, width, height, stride, imageCount, imageStride, optionsJson)でまとめて推論できます。どのタスクでも使え、設定は1枚ずつ推論するときと同じで、全画像に共通です。先頭を0として、i番目の画像は引数imagesの先頭からi × imageStrideバイト進んだ位置から始まります。補助入力を使う分類モデルでは、parametersに画像ごとの値を画像の順に並べて渡します。
+結果のDataは{"task", "images": [...]}の形のJSONで、"images"には1枚ずつ推論したときのDataと同じ内容が画像ごとに入ります。Mask・Confidence・ActivationMapは、全画像分を画像の順に並べた配列になります。
+特徴量モデル（features）では、Featuresに特徴ベクトル（行優先のfloat配列）が入ります。形はDataのshape（先頭が画像数）に入っています。
 [簡易アプリ](../inference-app/README.md)が画像デコード・可視化・APIの応用例です。
 SDK自体はGUIやHTTPに依存しません。

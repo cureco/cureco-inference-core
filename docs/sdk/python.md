@@ -60,7 +60,7 @@ if heat is not None:
 
 ## まとめて推論
 
-inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、同じ設定でまとめて推論し、画像ごとのinferenceと同じ形の結果をリストで返します。どのタスクでも使え、しきい値やタイル推論などの指定もinferenceと同じです。補助入力を使うモデルでは、paramsに画像ごとの値をリストで渡します。
+inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、まとめて推論します。戻り値は、1枚ずつinferenceを呼んだときの結果を画像の順に並べたリストです。どのタスクでも使え、しきい値やタイル推論などの指定もinferenceと同じで、全画像に共通です。補助入力を使うモデルでは、paramsに画像ごとの値をリストで渡します。
 
 ```python
 results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ごとの結果のリスト
@@ -68,7 +68,7 @@ results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ご
 
 ## 特徴量の抽出
 
-特徴量モデル（features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは、全画像を1回の推論で処理します。
+特徴量モデル（features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは、全画像を1回のモデル実行でまとめて推論します。
 戻り値はfloat32のnumpy配列で、形はモデルのlayoutに従います。NCなら(画像数, チャネル数)、NPCなら(画像数, 区画数, チャネル数)です。
 
 ```python

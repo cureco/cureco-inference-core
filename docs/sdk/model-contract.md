@@ -56,17 +56,17 @@ mask_policyを指定する場合background_modeはimplicit/explicit、ignore_ind
 "output_semantics": {"features": "embeddings", "layout": "NPC", "grid": [16, 16]}
 ```
 
-gridはNPCのときに書ける格子の行数・列数です。書いた場合、行数×列数をPと同じにします。gridは省略できます。
+layoutがNPCのときは、gridに格子の行数・列数を書けます（省略可）。書く場合は、行数×列数をPと一致させます。
 前処理は他のタスクと同じです（SDKでRGB化、bicubic/antialias stretch resize、1/255スケール、指定時はmean/std正規化）。
 入力画像がモデル入力と同じ大きさなら、resizeで画素値は変わりません（1/255スケールと、指定時の正規化は適用されます）。
 SDKの前処理の後に必要な処理（モデル内部の解像度への拡大、特徴の正規化など）は、ONNXグラフに含めます。
 
 ## まとめて推論
 
-同じ大きさの複数画像を、同じ設定で1回の呼び出しにまとめて渡せます（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使えます。
+同じ大きさの複数画像を1回の呼び出しでまとめて推論できます。設定は全画像に共通です（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使えます。
 
-- 特徴量モデルで、img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のセッション実行で推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
-- 分類・物体検出・セグメンテーションは、1枚ずつの推論と同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
+- 分類・物体検出・セグメンテーション：1枚ずつ推論するときと同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
+- 特徴量：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
 
 具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_feature_modelで生成できます。
 入力名・dtype・shape、output_semantics、preprocessing、idx_to_classなどを確認できます。
