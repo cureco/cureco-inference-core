@@ -1,50 +1,80 @@
 # Cureco Inference SDK
 
-ONNXモデルを組み込むための推論SDKと、実行形式でも使えるC#サンプルアプリです。
+ONNXモデルで画像の分類・物体検出・セマンティックセグメンテーションを実行する推論SDK（Python・C/C++・C#）と、ダウンロードしてすぐ使えるWindows用の簡易推論アプリです。
 
-| 目的 | 入口 |
+| 目的 | ドキュメント |
 | --- | --- |
-| アプリで推論する | [簡易アプリ](docs/inference-app/README.md) |
-| Pythonへ組み込む | [Python SDK](docs/sdk/python.md) |
-| C / C++へ組み込む | [Native SDK](docs/sdk/native.md) |
-| C#へ組み込む | [C# SDK](docs/sdk/csharp.md) |
+| プログラムを書かずにアプリで推論する | [簡易推論アプリ](docs/inference-app/README.md) |
+| Pythonのプログラムに組み込む | [Python SDK](docs/sdk/python.md) |
+| C/C++のプログラムに組み込む | [Native SDK](docs/sdk/native.md) |
+| C#のプログラムに組み込む | [C# SDK](docs/sdk/csharp.md) |
 | ソースからビルドする | [ビルドと配布](docs/building/README.md) |
 
-配布物は[GitHub Releases](https://github.com/cureco/cureco-inference-core/releases)から取得してください。
-アプリZIPは署名なしです。Windowsの発行元確認・警告については[利用手順](docs/inference-app/README.md)を確認してください。
-wheel・NuGetもRelease添付ファイルから取得します。PyPI/NuGet.orgで同じバージョンが公開されているとは限りません。
-対応環境はWindows x64とLinux x64（glibc 2.28以降）です。既定でGPU/NPUを自動選択し、使えなければCPUで動きます。
+## 入手
 
-| 配布物 | 同梱ランタイム | 自動選択されるアクセラレータ |
+| 配布物 | 入手先 |
+| --- | --- |
+| Python wheel `cureco-inference-core`（Windows x64・Linux x64） | PyPI（`pip install cureco-inference-core`）、GitHub Releases |
+| Python wheel `cureco-inference-core-gpu`（Linux x64・CUDA版、約250 MB） | GitHub Releases（PyPIのファイルサイズ上限を超えるため） |
+| NuGetパッケージ `Cureco.Inference.Core`（Windows x64） | NuGet.org、GitHub Releases |
+| Native SDK（`NativeSDK-win-x64.zip`・`NativeSDK-linux-x64.zip`・`NativeSDK-linux-x64-gpu.zip`） | GitHub Releases |
+| 簡易推論アプリのZIP（`InferenceApp-win-x64-unsigned.zip`） | GitHub Releases |
+
+配布物は[GitHub Releases](https://github.com/cureco/cureco-inference-core/releases)にまとめています。同じバージョンなら、どこから入手しても中身は同じです。
+対応環境はWindows x64とLinux x64（glibc 2.28以降）です。
+
+## アクセラレータ
+
+既定では、同梱のONNX Runtimeで使えるアクセラレータを自動で選びます。選んだアクセラレータでモデルを読み込めないときは、CPUで実行します。
+
+| 配布物 | 同梱のONNX Runtime | 自動で使うアクセラレータ |
 | --- | --- | --- |
-| Windows x64（wheel・NuGet・Native SDK） | ONNX Runtime DirectML版 | DirectX 12対応GPU（DirectML） |
-| Linux x64 wheel cureco-inference-core | ONNX Runtime CPU版 | なし（CPU） |
-| Linux x64 wheel cureco-inference-core-gpu | ONNX Runtime CUDA版 | NVIDIA GPU（CUDA 13・cuDNN 9） |
+| Windows x64（wheel・NuGetパッケージ・Native SDK） | DirectML版 | DirectX 12対応GPU（DirectML） |
+| Linux x64 CPU版（wheel `cureco-inference-core`・`NativeSDK-linux-x64.zip`） | CPU版 | CPUのみ |
+| Linux x64 CUDA版（wheel `cureco-inference-core-gpu`・`NativeSDK-linux-x64-gpu.zip`） | CUDA版 | NVIDIA GPU（CUDA 13・cuDNN 9が必要） |
 
-詳細は[実行プロバイダ](docs/sdk/providers.md)を参照してください。
+CUDA版のwheelは、GitHub Releasesからダウンロードしたファイルを`python -m pip install "<ダウンロードした.whlファイルのパス>[cuda]"`でインストールすると、CUDA 13とcuDNN 9もpipで一緒に入ります。NVIDIAドライバーはCUDA 13に対応したものをインストールしておきます。CPU版とCUDA版のwheelは、同じ環境にどちらか1つだけ入れます。
+CUDA版のNative SDKを使うときは、CUDA 13対応のNVIDIAドライバー、CUDA 13、cuDNN 9をシステムにインストールしておきます。
+アクセラレータ（ONNX Runtimeの実行プロバイダ）を選ぶ順番と指定方法は[実行プロバイダ](docs/sdk/providers.md)にあります。
+
+## 使えるモデル
+
+使えるのは、モデルの入出力の仕様を書いたJSON（モデル契約）を、ONNXのメタデータ`cureco_contract`に書き込んだモデルです。
+モデル契約には次の内容を書きます。
+
+- タスク（分類・物体検出・セマンティックセグメンテーション）
+- 画像入力`img_tensor`の型と形
+- 画像のほかに数値も受け取るモデルでは、補助入力`param_tensor`の型と形
+- 出力の意味、前処理、クラス名
+
+モデル側の条件は次のとおりです。
+
+- 画像入力の名前が`img_tensor`で、float32・NCHW・3チャネル・高さと幅が固定であること
+- 出力がタスクごとの形であること（分類：ロジット[B,C]、物体検出：`boxes`・`labels`・`scores`、セマンティックセグメンテーション：ロジット[B,C,H,W]）
+- 重みも含めて1つのONNXファイルにまとまっていること
+
+手持ちのONNXモデルは、この条件に合っていれば、モデル契約を書き込むと使えます。入力名や出力の形は、ONNXに書き出すとき（PyTorchなら`torch.onnx.export`の`input_names`・`output_names`）に合わせます。書き方は[モデル契約](docs/sdk/model-contract.md)にあります。
 
 ## 構成
 
 ```text
 sdk/
-  native/                  C++共通実装、C ABI、C++ラッパー
-  python/                  Pythonバインディング・wheelビルド
-  csharp/                  C#バインディング・NuGetビルド
+  native/                  C++の推論処理、C ABI、C++ラッパー
+  python/                  Pythonバインディング、wheelのビルド
+  csharp/                  C#バインディング、NuGetパッケージのビルド
 examples/
-  python/minimal/          GUIなしの最小サンプル
-  c/minimal/
-  cpp/minimal/
-  csharp/minimal/
-  csharp/inference-app/    C#アプリ、Visual Studio solution、テスト、installer
-tests/integration/         合成モデルによる横断テスト
-docs/                     利用・組み込み・ビルド手順
-.github/                  公開ソース検査とビルドCI
+  python/minimal/          Pythonの最小サンプル
+  c/minimal/               Cの最小サンプル
+  cpp/minimal/             C++の最小サンプル
+  csharp/minimal/          C#の最小サンプル
+  csharp/inference-app/    簡易推論アプリ（Visual Studioソリューション、テスト、インストーラー定義）
+tests/integration/         合成モデルで各言語の結果が一致するかを確かめるテスト
+docs/                      利用・組み込み・ビルドの手順
+.github/                   公開ソースの検査とビルドCI
 ```
 
-推論処理はsdk/nativeに一本化しています。PythonとC#は同じネイティブSDKを呼びます。
-簡易アプリもSDK利用例であり、配布NuGetを参照します。
-分類、物体検出、セマンティックセグメンテーションに対応します。
-任意のONNXが使えるわけではありません。[モデル契約](docs/sdk/model-contract.md)を確認してください。
+推論処理は`sdk/native`の1か所にまとめ、PythonとC#からは同じNative SDKを呼びます。
+簡易推論アプリは、NuGetパッケージ`Cureco.Inference.Core`を使ったSDKの組み込み例でもあります。
 
-ソースは[MIT](LICENSE)。依存ライブラリのライセンスも配布物に同梱します。
-信頼できるモデルのみを使用し、[セキュリティ方針](SECURITY.md)を確認してください。
+ソースコードは[MITライセンス](LICENSE)で公開しています。依存ライブラリのライセンス文書は各配布物に同梱しています。
+モデルファイルは信頼できる入手元のものだけを使ってください。詳しくは[セキュリティ方針](SECURITY.md)にあります。

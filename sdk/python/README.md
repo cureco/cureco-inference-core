@@ -1,18 +1,23 @@
-# Cureco inference Python SDK
+# Cureco Inference Python SDK
 
-Thin Python bindings to the shared native inference SDK.
-Platform wheels include the native runtime and its license notices; Python ONNX Runtime is not required.
+Python bindings for the Cureco inference engine, the same C++ engine as the Native SDK (C/C++) and the C# SDK.
+The wheels bundle the Native SDK and ONNX Runtime, with their license notices.
 
-Install with Python 3.10 or later on Windows x64 or Linux x64 (glibc 2.28+):
+Requires Python 3.10 or later on Windows x64 or Linux x64 (glibc 2.28+).
 
 ```sh
 python -m pip install --upgrade cureco-inference-core
 ```
 
-The Windows wheel uses DirectML GPUs. On Linux, the CUDA build is the separate
-distribution `cureco-inference-core-gpu` (install only one of the two; add the
-`cuda` extra to install CUDA 13 and cuDNN 9 from NVIDIA's pip packages).
-By default the first available accelerator is used and CPU otherwise.
+- Windows: inference runs on DirectX 12-capable GPUs through DirectML.
+- Linux: `cureco-inference-core` runs on the CPU. For NVIDIA GPUs, download the
+  `cureco-inference-core-gpu` wheel (about 250 MB) from
+  [GitHub Releases](https://github.com/cureco/cureco-inference-core/releases) and install it with
+  `python -m pip install "<path to the downloaded .whl file>[cuda]"`. The `cuda` extra installs CUDA 13 and cuDNN 9 from NVIDIA's pip packages; install an NVIDIA driver that supports CUDA 13.
+  Both distributions provide the same `cureco_inference_core` module. Install only one of them per environment.
+
+By default the SDK selects an available accelerator and falls back to the CPU when no accelerator is available or the model cannot be loaded on it.
+See [execution providers](https://github.com/cureco/cureco-inference-core/blob/main/docs/sdk/providers.md).
 
 ```python
 from PIL import Image
@@ -24,6 +29,20 @@ with CurecoInference() as engine:
     print(result)
 ```
 
-Classification returns every class with class_id/label/confidence, highest first, detection returns detections,
-and semantic segmentation returns a dictionary including an int32 mask.
-Use only trusted model files. See the public repository docs for the model contract.
+NumPy and Pillow are installed with the package. `inference` accepts a PIL image or a NumPy uint8 array
+(height × width × 3 with `color="RGB"` (default) or `color="BGR"`, or height × width with `color="GRAY"`; gray images are expanded to 3 channels).
+For models with the auxiliary numeric input `param_tensor`, pass the values as the second argument:
+`engine.inference(image, [0.5, 1.2])`.
+One engine can be called from several threads; the calls run one at a time.
+
+Results depend on the task:
+
+- Classification: a list of every class with `class_id`, `label` and `confidence`, highest confidence first.
+- Object detection: a list of detections with `class_id`, `label`, `confidence` and `box` (`[x1, y1, x2, y2]` in original image pixels).
+- Semantic segmentation: a dictionary that includes `mask`, an int32 NumPy array (height × width) at the original image resolution.
+
+The model must contain a Cureco model contract: JSON in the ONNX metadata `cureco_contract` that describes the task,
+the image input (`img_tensor`, float32 NCHW, 3 channels, fixed size), the optional auxiliary numeric input (`param_tensor`), output semantics, preprocessing and class names.
+Store the weights inside the ONNX file. See the
+[model contract](https://github.com/cureco/cureco-inference-core/blob/main/docs/sdk/model-contract.md).
+Load model files from sources you trust.
