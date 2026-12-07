@@ -60,7 +60,7 @@ if heat is not None:
 
 ## まとめて推論
 
-inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、まとめて推論します。戻り値は、1枚ずつinferenceを呼んだときの結果を画像の順に並べたリストです。どのタスクでも使え、しきい値やタイル推論などの指定もinferenceと同じで、全画像に共通です。補助入力を使うモデルでは、paramsに画像ごとの値をリストで渡します。
+inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、まとめて推論します。戻り値は、1枚ずつinferenceを呼んだときの結果を画像の順に並べたリストです。どのタスクでも使え、しきい値やタイル推論などの指定もinferenceと同じで、全画像に共通です。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。補助入力を使う分類モデルでは、paramsに画像ごとの値を画像の順にリストで渡します。
 
 ```python
 results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ごとの結果のリスト
@@ -68,7 +68,7 @@ results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ご
 
 ## 特徴量の抽出
 
-特徴量モデル（features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは、全画像を1回のモデル実行でまとめて推論します。
+特徴量の抽出モデル（features）では、全画像の特徴ベクトルを1つのnumpy配列で受け取れるextract_featuresを使えます。extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは全画像を1回のモデル実行でまとめて推論し、1に固定したモデルは1枚ずつ順に推論します。
 戻り値はfloat32のnumpy配列で、形はモデルのlayoutに従います。NCなら(画像数, チャネル数)、NPCなら(画像数, 区画数, チャネル数)です。
 
 ```python
@@ -76,7 +76,7 @@ crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像の
 features = engine.extract_features(crops, color="BGR")      # NPC なら (N, P, C) float32
 ```
 
-inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。layoutも含み、モデルがgridを宣言している場合はgridも含みます。
+inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。辞書にはlayoutも入ります。モデルがgridを宣言している場合はgridも入ります。
 
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。

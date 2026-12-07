@@ -39,22 +39,31 @@ mask_policyを指定する場合background_modeはimplicit/explicit、ignore_ind
 値は0以上で正規化しません。SDKは1位クラスの面を取り出し、その最大値で割って0〜1にして返します。
 宣言されていない追加出力、宣言と名前・並びが違う出力は拒否します。宣言のないモデルは従来どおり動作します。
 
-## 特徴量（features）
+## 特徴量の抽出（features）
 
-モデルが出力する特徴ベクトルを、SDKがそのまま返すタスクです。類似画像の検索、良品画像との比較による異常検知、クラスタリングなど、特徴量を使う処理をSDKで動かすときに使います。
-出力はfeatures（float32）の1つだけで、形はlayoutで指定します。
+モデルが出力する特徴ベクトルを、SDKがそのまま返すタスクです。類似画像の検索、良品画像との比較による異常検知、クラスタリングなどに使う特徴量を、SDKで抽出するときに使います。
+出力はfeatures（float32）の1つだけです。featuresの形は、契約のoutput_semanticsのlayoutで指定します。
 
 | layout | featuresの形 | 内容 |
 | --- | --- | --- |
 | NC | [B,C] | 画像1枚につき1本のC次元特徴ベクトル |
 | NPC | [B,P,C] | 画像を格子に分けた区画ごとのC次元特徴ベクトル（画像1枚につきP本） |
 
-契約のoutput_semanticsには次のように書きます。
+契約のoutput_semanticsには、layoutに応じてどちらか一方を書きます。
+
+NCの場合：
 
 ```json
 "output_semantics": {"features": "embeddings", "layout": "NC"}
+```
+
+NPCの場合：
+
+```json
 "output_semantics": {"features": "embeddings", "layout": "NPC", "grid": [16, 16]}
 ```
+
+featuresには、出力が特徴ベクトルであることを表す"embeddings"を指定します。
 
 layoutがNPCのときは、gridに格子の行数・列数を書けます（省略可）。書く場合は、行数×列数をPと一致させます。
 前処理は他のタスクと同じです（SDKでRGB化、bicubic/antialias stretch resize、1/255スケール、指定時はmean/std正規化）。
@@ -63,10 +72,10 @@ SDKの前処理の後に必要な処理（モデル内部の解像度への拡�
 
 ## まとめて推論
 
-同じ大きさの複数画像を1回の呼び出しでまとめて推論できます。設定は全画像に共通です（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使えます。
+同じ大きさの複数画像を1回の呼び出しでまとめて推論できます（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使え、設定は全画像に共通です。
 
 - 分類・物体検出・セグメンテーション：1枚ずつ推論するときと同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
-- 特徴量：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
+- 特徴量の抽出：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
 
 具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_feature_modelで生成できます。
 入力名・dtype・shape、output_semantics、preprocessing、idx_to_classなどを確認できます。

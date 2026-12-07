@@ -26,7 +26,7 @@ Linuxではlibをライブラリ探索パスへ追加するかRPATHを設定し�
 
 ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用します。
 タイル推論・検出件数の上限などはci_run_with_optionsにJSONで指定します（キーはinference.hを参照）。
-領域分割の画素ごとの信頼度はci_result_confidenceで取得します（float32、maskと同じ並び）。
+セグメンテーションの画素ごとの信頼度はci_result_confidenceで取得します（float32、maskと同じ並び）。
 入力バッファはci_run完了まで有効に保ちます。
 結果JSONとint32 maskはci_result_destroyまで有効で、保持する場合はコピーします。
 判定根拠マップを持つ分類モデルでは、ci_result_activation_mapが1位クラスのfloat32格子（行優先、0〜1）と幅・高さを返します。
@@ -35,9 +35,9 @@ ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用しま�
 bytesには全画像分のバイト数を指定します。
 先頭を0として、i番目の画像はpixelsからi × image_strideバイト進んだ位置から始まります。image_strideは、ある画像の先頭から次の画像の先頭までのバイト数です。隙間なく並べた場合はheight × stride（strideは1行のバイト数）です。
 補助入力を使う分類モデルでは、paramsに画像ごとの値を画像の順に並べ、param_countに全画像分の個数を指定します。
-分類・物体検出・セグメンテーションの結果JSONは{"task", "images": [...]}で、imagesには画像ごとにci_run_with_optionsと同じ内容が入ります。セグメンテーションのmaskと信頼度、分類の判定根拠マップは、ci_result_mask・ci_result_confidence・ci_result_activation_mapから、全画像分を画像の順に続けて並べた配列で取得します。
-特徴量モデル（features）では、バッチ軸が可変なら全画像を1回のモデル実行でまとめて推論します。特徴ベクトルはci_result_tensorで取得します。戻り値はfloat32・行優先の配列で、形は結果JSONのshape（先頭が画像数）に入っています。要素数はcountが指す変数に書き込まれます。ci_runで1枚を推論した場合は、画像数1の形で返ります。
+分類・物体検出・セグメンテーションの結果JSONは`{"task": タスク名, "images": [...]}`で、imagesには、ci_run_with_optionsで1枚ずつ推論したときの結果JSONと同じ内容が画像ごとに入ります。セグメンテーションのmaskと信頼度、分類の判定根拠マップは、ci_result_mask・ci_result_confidence・ci_result_activation_mapから、全画像分を画像の順に続けて並べた配列で取得します。
+特徴量の抽出モデル（features）では、バッチ軸が可変なら全画像を1回のモデル実行でまとめて推論し、1に固定したモデルなら1枚ずつ順に推論します。特徴ベクトルはci_result_tensorで取得します。戻り値はfloat32・行優先の配列で、形は結果JSONのshape（先頭が画像数）に入っています。要素数はcountが指す変数に書き込まれます。ci_runで1枚を推論した場合も、ci_result_tensorは先頭が1（画像数1）の形で特徴ベクトルを返します。
 ci_result_tensorのポインターはci_result_destroyを呼ぶまで有効です。破棄後も使う場合はコピーします。
-ci_run_batchとci_result_tensorは0.4.0で追加した関数です。ABIのバージョンはv1のまま変わりません。0.3.0以前のSDKライブラリとも組み合わせるアプリでは、GetProcAddress（Windows）またはdlsym（Linux）で両方のシンボルがあることを確かめてから呼び出します。
+ci_run_batchとci_result_tensorは0.4.0で追加した関数です。ABIのバージョンはv1のまま変わりません。0.3.0以前のSDKライブラリと組み合わせて動く可能性があるアプリでは、GetProcAddress（Windows）またはdlsym（Linux）で両方のシンボルがあることを確かめてから呼び出します。
 戻り値でエラーを確認し、同じスレッドでci_last_errorを読みます。文字列はUTF-8です。
 C++のEngineとResultは破棄時にリソースを解放します。詳細は公開ヘッダーを参照してください。
