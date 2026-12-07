@@ -63,19 +63,19 @@ NPCの場合：
 "output_semantics": {"features": "embeddings", "layout": "NPC", "grid": [16, 16]}
 ```
 
-featuresには、出力が特徴ベクトルであることを表す"embeddings"を指定します。
+output_semanticsのfeaturesには、出力が特徴ベクトルであることを表す"embeddings"を指定します。
 
 layoutがNPCのときは、gridに格子の行数・列数を書けます（省略可）。書く場合は、行数×列数をPと一致させます。
 前処理は他のタスクと同じです（SDKでRGB化、bicubic/antialias stretch resize、1/255スケール、指定時はmean/std正規化）。
 入力画像がモデル入力と同じ大きさなら、resizeで画素値は変わりません（1/255スケールと、指定時の正規化は適用されます）。
-SDKの前処理の後に必要な処理（モデル内部の解像度への拡大、特徴の正規化など）は、ONNXグラフに含めます。
+SDKの前処理の後に必要な処理（モデル内部の解像度への拡大、出力する特徴ベクトルのL2正規化など）は、ONNXグラフに含めます。
 
 ## まとめて推論
 
 同じ大きさの複数画像を1回の呼び出しでまとめて推論できます（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使え、設定は全画像に共通です。
 
 - 分類・物体検出・セグメンテーション：1枚ずつ推論するときと同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
-- 特徴量の抽出：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
+- 特徴量の抽出：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。どちらの場合も、全画像の特徴ベクトルを1つの配列（先頭が画像数）で返します。
 
 具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_feature_modelで生成できます。
 入力名・dtype・shape、output_semantics、preprocessing、idx_to_classなどを確認できます。
