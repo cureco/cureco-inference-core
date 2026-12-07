@@ -426,6 +426,124 @@ def test_segmentation_confidence_and_tiling(engine, tmp_path):
     np.testing.assert_allclose(exact['confidence'][:8, :12], quarter['confidence'], atol=1e-6)
 
 
+def write_patch_model(path, batch='batch', mutate=None):
+    """Patch feature model: 4x4 average pooling of the 8x12 input gives a 2x3 grid of RGB vectors [B,6,3]."""
+    inputs = [H.make_tensor_value_info('img_tensor', T.FLOAT, [batch, 3, 8, 12])]
+    outputs = [H.make_tensor_value_info('features', T.FLOAT, [batch, 6, 3])]
+    const = lambda n, v: H.make_node('Constant', [], [n], value=numpy_helper.from_array(np.asarray(v)))
+    nodes = [H.make_node('AveragePool', ['img_tensor'], ['pooled'], kernel_shape=[4, 4], strides=[4, 4]),
+             const('flat', np.array([0, 3, 6], np.int64)),
+             H.make_node('Reshape', ['pooled', 'flat'], ['grid']),
+             H.make_node('Transpose', ['grid'], ['features'], perm=[0, 2, 1])]
+    model = H.make_model(H.make_graph(nodes, 'patches', inputs, outputs), opset_imports=[H.make_opsetid('', 17)], ir_version=8)
+    c = dict(schema_version=1, task='patch_features', image_layout='NCHW',
+             inputs=[dict(name='img_tensor', dtype='float', shape=[batch, 3, 8, 12])],
+             outputs=[dict(name='features', dtype='float', shape=[batch, 6, 3])],
+             preprocessing=dict(location='outside_graph', color='RGB', scale=1/255, normalization=None,
+                                resize=dict(mode='stretch', size=[8, 12], interpolation='bicubic', antialias=True)),
+             output_semantics=dict(features='patch_embeddings', layout='NPC', grid=[2, 3]))
+    metadata = {'dataset_type': 'patch_features'}
+    if mutate:
+        mutate(c, metadata)
+    metadata['cureco_contract'] = c
+    for k, v in metadata.items():
+        m = model.metadata_props.add(); m.key = k; m.value = json.dumps(v)
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
+    return path
+
+
+def pooled_patches(images):
+    """Test oracle: images already at the model size, so the SDK resize is an identity."""
+    x = images.astype(np.float32) / 255
+    return x.reshape(len(x), 2, 4, 3, 4, 3).mean(axis=(2, 4)).reshape(len(x), 6, 3)
+
+
+def test_patch_features_batch(engine, tmp_path):
+    engine.load_model(str(write_patch_model(tmp_path/'patches.onnx')), ['CPUExecutionProvider'])
+    assert engine.model_type == 'patch_features'
+    images = np.random.default_rng(3).integers(0, 256, (5, 8, 12, 3), dtype=np.uint8)
+    features = engine.extract_features(images)
+    assert features.dtype == np.float32 and features.shape == (5, 6, 3)
+    np.testing.assert_allclose(features, pooled_patches(images), atol=1e-6)
+    # Colour conversion, a list of images and a batch of one give the same vectors.
+    np.testing.assert_array_equal(engine.extract_features(images[..., ::-1], color='BGR'), features)
+    np.testing.assert_array_equal(engine.extract_features(list(images[:2])), features[:2])
+    single = engine.inference(images[1])
+    assert single['task'] == 'patch_features' and single['shape'] == [6, 3] and single['grid'] == [2, 3]
+    np.testing.assert_array_equal(single['features'], features[1])
+    gray = images[..., 0]
+    expected = pooled_patches(np.repeat(gray[..., None], 3, axis=3))
+    np.testing.assert_allclose(engine.extract_features(gray, color='GRAY'), expected, atol=1e-6)
+
+
+def test_patch_features_resize_other_sizes(engine, tmp_path):
+    engine.load_model(str(write_patch_model(tmp_path/'patches.onnx')))
+    image = np.random.default_rng(4).integers(0, 256, (16, 24, 3), dtype=np.uint8)
+    resized = np.asarray(Image.fromarray(image).resize((12, 8), Image.Resampling.BICUBIC))
+    np.testing.assert_allclose(engine.extract_features(image[None])[0], pooled_patches(resized[None])[0], atol=1e-6)
+
+
+def test_patch_features_strided_batch_buffer(tmp_path):
+    import ctypes as ct
+    with NativeInference() as native:
+        native.load_model(write_patch_model(tmp_path/'patches.onnx'))
+        # Two 12x8 images inside rows of 16 pixels, with a gap of two rows between images.
+        buffer = np.random.default_rng(5).integers(0, 256, (2, 10, 16, 3), dtype=np.uint8)
+        result = ct.c_void_p()
+        code = native._lib.ci_run_batch(native._handle, buffer.ctypes.data, buffer.nbytes, 12, 8, 16 * 3, 0, 2,
+                                        10 * 16 * 3, None, ct.byref(result))
+        assert code == 0, native._lib.ci_last_error()
+        try:
+            got = native._tensor(result, json.loads(native._lib.ci_result_json(result))['shape'])
+        finally:
+            native._lib.ci_result_destroy(result)
+        np.testing.assert_allclose(got, pooled_patches(np.ascontiguousarray(buffer[:, :8, :12])), atol=1e-6)
+        for count, image_stride, nbytes in [(2, 10 * 16 * 3, 10 * 16 * 3 + 7 * 16 * 3 + 12 * 3 - 1), (2, 100, buffer.nbytes),
+                                            (0, 0, buffer.nbytes), (5000, 0, buffer.nbytes)]:
+            result = ct.c_void_p(1)
+            code = native._lib.ci_run_batch(native._handle, buffer.ctypes.data, nbytes, 12, 8, 16 * 3, 0, count,
+                                            image_stride, None, ct.byref(result))
+            assert code != 0 and not result.value
+        result = ct.c_void_p(1)
+        assert native._lib.ci_run_batch(native._handle, buffer.ctypes.data, buffer.nbytes, 12, 8, 16 * 3, 0, 1, 0,
+                                        b'{"unknown": 1}', ct.byref(result)) != 0
+
+
+def test_patch_features_fixed_batch_runs_one_image(engine, tmp_path):
+    engine.load_model(str(write_patch_model(tmp_path/'one.onnx', batch=1)))
+    images = np.zeros((2, 8, 12, 3), np.uint8)
+    assert engine.extract_features(images[:1]).shape == (1, 6, 3)
+    with pytest.raises(RuntimeError, match='fixed batch'):
+        engine.extract_features(images)
+
+
+def test_batch_runs_require_patch_feature_models(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'cls.onnx')))
+    with pytest.raises(RuntimeError, match='patch_features'):
+        engine.extract_features(np.zeros((1, 8, 12, 3), np.uint8))
+
+
+@pytest.mark.parametrize('case', ['layout', 'meaning', 'grid', 'unknown', 'no_contract'])
+def test_invalid_patch_feature_models_rejected(engine, tmp_path, case):
+    def mutate(c, m):
+        if case == 'layout': c['output_semantics']['layout'] = 'NCP'
+        elif case == 'meaning': c['output_semantics']['features'] = 'logits'
+        elif case == 'grid': c['output_semantics']['grid'] = [2, 2]
+        elif case == 'unknown': c['output_semantics']['scale'] = 1
+        else: c.clear(); c.update(schema_version=None)
+    if case == 'no_contract':
+        path = write_patch_model(tmp_path/'bad.onnx')
+        model = onnx.load(path)
+        del model.metadata_props[:]
+        m = model.metadata_props.add(); m.key = 'dataset_type'; m.value = json.dumps('patch_features')
+        onnx.save(model, path)
+    else:
+        path = write_patch_model(tmp_path/'bad.onnx', mutate=mutate)
+    with pytest.raises((RuntimeError, ValueError)):
+        engine.load_model(str(path))
+
+
 if __name__ == '__main__':
     import sys
     directory = Path(sys.argv[1]); directory.mkdir(parents=True, exist_ok=True)

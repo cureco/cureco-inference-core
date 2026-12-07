@@ -44,12 +44,28 @@ def _preload_cuda_libraries(runtime_dir):
                 break
 
 
+def _bundled_library():
+    """The runtime packaged with the wheel, next to this module.
+
+    An editable install imports this module from the source tree while the build hook places
+    the runtime under site-packages, so the package folder on each import path is checked too.
+    """
+    name = 'cureco_inference.dll' if sys.platform == 'win32' else 'libcureco_inference.so'
+    own = Path(__file__).resolve().parent / '_native' / name
+    if own.is_file():
+        return own
+    for entry in sys.path:
+        candidate = Path(entry or '.') / 'cureco_inference_core' / '_native' / name
+        if candidate.is_file():
+            return candidate
+    return own
+
+
 class NativeInference:
     def __init__(self, library_path=None):
         path = library_path or os.environ.get('CURECO_NATIVE_LIBRARY')
         if not path:
-            name = 'cureco_inference.dll' if sys.platform == 'win32' else 'libcureco_inference.so'
-            path = Path(__file__).resolve().parent / '_native' / name
+            path = _bundled_library()
         path = Path(path).resolve()
         if not path.is_file():
             raise RuntimeError(
@@ -92,6 +108,14 @@ class NativeInference:
         if self._has_activation_map:
             lib.ci_result_activation_map.argtypes = [ct.c_void_p, ct.POINTER(ct.c_int32), ct.POINTER(ct.c_int32)]
             lib.ci_result_activation_map.restype = ct.POINTER(ct.c_float)
+        # Optional after 0.3.0: patch feature models need ci_run_batch and ci_result_tensor.
+        self._has_batch = hasattr(lib, 'ci_run_batch') and hasattr(lib, 'ci_result_tensor')
+        if self._has_batch:
+            lib.ci_run_batch.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_int32, ct.c_int32, ct.c_size_t,
+                                         ct.c_int32, ct.c_size_t, ct.c_size_t, ct.c_char_p, ct.POINTER(ct.c_void_p)]
+            lib.ci_run_batch.restype = ct.c_int
+            lib.ci_result_tensor.argtypes = [ct.c_void_p, ct.POINTER(ct.c_size_t)]
+            lib.ci_result_tensor.restype = ct.POINTER(ct.c_float)
         lib.ci_result_destroy.argtypes = [ct.c_void_p]
         lib.ci_result_destroy.restype = None
         try:
@@ -222,6 +246,10 @@ class NativeInference:
                     return items
                 if data['task'] == 'detection':
                     return data['detections']
+                if data['task'] == 'patch_features':
+                    data['features'] = self._tensor(result, data['shape'])[0]
+                    data['shape'] = data['shape'][1:]
+                    return data
                 count = ct.c_size_t()
                 ptr = self._lib.ci_result_mask(result, ct.byref(count))
                 data['mask'] = np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(data['height'], data['width'])
@@ -230,6 +258,44 @@ class NativeInference:
                 return data
             finally:
                 self._lib.ci_result_destroy(result)
+
+    def extract_features(self, images, *, color='RGB'):
+        """Patch features of a patch_features model for a batch of equally sized images.
+
+        images: uint8 array (N, H, W, 3) for RGB/BGR or (N, H, W) for GRAY, or a sequence of such
+        images. Returns float32 (N, patches, channels); all images run in one session run.
+        """
+        if color not in ('RGB', 'BGR', 'GRAY'):
+            raise ValueError('color must be RGB, BGR or GRAY')
+        array = np.asarray(images)
+        if array.dtype != np.uint8:
+            raise ValueError('Images must contain uint8 pixels')
+        if not ((array.ndim == 4 and array.shape[3] == 3 and color != 'GRAY') or
+                (array.ndim == 3 and color == 'GRAY')):
+            raise ValueError('Image batch shape does not match color format')
+        if array.shape[0] == 0:
+            raise ValueError('At least one image is required')
+        array = np.ascontiguousarray(array)
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError('Model is not loaded')
+            if not self._has_batch:
+                raise RuntimeError('Native SDK is too old: ci_run_batch is required for patch features')
+            result = ct.c_void_p()
+            self._check(self._lib.ci_run_batch(
+                self._handle, array.ctypes.data, array.nbytes, array.shape[2], array.shape[1], array.strides[1],
+                {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color], array.shape[0], array.strides[0], None, ct.byref(result)))
+            try:
+                return self._tensor(result, json.loads(self._lib.ci_result_json(result))['shape'])
+            finally:
+                self._lib.ci_result_destroy(result)
+
+    def _tensor(self, result, shape):
+        count = ct.c_size_t()
+        ptr = self._lib.ci_result_tensor(result, ct.byref(count))
+        if not ptr or count.value != int(np.prod(shape)):
+            raise RuntimeError('Native SDK returned no patch features')
+        return np.ctypeslib.as_array(ptr, shape=(count.value,)).copy().reshape(shape)
 
     def _activation_map(self, result):
         """Activation map (top class, or activation_map_class) as an owned float32 array (height, width), 0..1."""
