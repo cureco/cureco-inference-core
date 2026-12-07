@@ -426,23 +426,31 @@ def test_segmentation_confidence_and_tiling(engine, tmp_path):
     np.testing.assert_allclose(exact['confidence'][:8, :12], quarter['confidence'], atol=1e-6)
 
 
-def write_patch_model(path, batch='batch', mutate=None):
-    """Patch feature model: 4x4 average pooling of the 8x12 input gives a 2x3 grid of RGB vectors [B,6,3]."""
+def write_feature_model(path, layout='NPC', batch='batch', mutate=None):
+    """Feature model. NPC: 4x4 average pooling of the 8x12 input gives a 2x3 grid of RGB vectors [B,6,3].
+    NC: the mean colour of the image, one RGB vector per image [B,3]."""
     inputs = [H.make_tensor_value_info('img_tensor', T.FLOAT, [batch, 3, 8, 12])]
-    outputs = [H.make_tensor_value_info('features', T.FLOAT, [batch, 6, 3])]
     const = lambda n, v: H.make_node('Constant', [], [n], value=numpy_helper.from_array(np.asarray(v)))
-    nodes = [H.make_node('AveragePool', ['img_tensor'], ['pooled'], kernel_shape=[4, 4], strides=[4, 4]),
-             const('flat', np.array([0, 3, 6], np.int64)),
-             H.make_node('Reshape', ['pooled', 'flat'], ['grid']),
-             H.make_node('Transpose', ['grid'], ['features'], perm=[0, 2, 1])]
-    model = H.make_model(H.make_graph(nodes, 'patches', inputs, outputs), opset_imports=[H.make_opsetid('', 17)], ir_version=8)
-    c = dict(schema_version=1, task='patch_features', image_layout='NCHW',
+    if layout == 'NPC':
+        shape = [batch, 6, 3]
+        nodes = [H.make_node('AveragePool', ['img_tensor'], ['pooled'], kernel_shape=[4, 4], strides=[4, 4]),
+                 const('flat', np.array([0, 3, 6], np.int64)),
+                 H.make_node('Reshape', ['pooled', 'flat'], ['grid']),
+                 H.make_node('Transpose', ['grid'], ['features'], perm=[0, 2, 1])]
+        semantics = dict(features='embeddings', layout='NPC', grid=[2, 3])
+    else:
+        shape = [batch, 3]
+        nodes = [H.make_node('ReduceMean', ['img_tensor'], ['features'], axes=[2, 3], keepdims=0)]
+        semantics = dict(features='embeddings', layout='NC')
+    outputs = [H.make_tensor_value_info('features', T.FLOAT, shape)]
+    model = H.make_model(H.make_graph(nodes, 'features', inputs, outputs), opset_imports=[H.make_opsetid('', 17)], ir_version=8)
+    c = dict(schema_version=1, task='features', image_layout='NCHW',
              inputs=[dict(name='img_tensor', dtype='float', shape=[batch, 3, 8, 12])],
-             outputs=[dict(name='features', dtype='float', shape=[batch, 6, 3])],
+             outputs=[dict(name='features', dtype='float', shape=shape)],
              preprocessing=dict(location='outside_graph', color='RGB', scale=1/255, normalization=None,
                                 resize=dict(mode='stretch', size=[8, 12], interpolation='bicubic', antialias=True)),
-             output_semantics=dict(features='patch_embeddings', layout='NPC', grid=[2, 3]))
-    metadata = {'dataset_type': 'patch_features'}
+             output_semantics=semantics)
+    metadata = {'dataset_type': 'features'}
     if mutate:
         mutate(c, metadata)
     metadata['cureco_contract'] = c
@@ -459,9 +467,9 @@ def pooled_patches(images):
     return x.reshape(len(x), 2, 4, 3, 4, 3).mean(axis=(2, 4)).reshape(len(x), 6, 3)
 
 
-def test_patch_features_batch(engine, tmp_path):
-    engine.load_model(str(write_patch_model(tmp_path/'patches.onnx')), ['CPUExecutionProvider'])
-    assert engine.model_type == 'patch_features'
+def test_grid_features_batch(engine, tmp_path):
+    engine.load_model(str(write_feature_model(tmp_path/'grid.onnx')), ['CPUExecutionProvider'])
+    assert engine.model_type == 'features'
     images = np.random.default_rng(3).integers(0, 256, (5, 8, 12, 3), dtype=np.uint8)
     features = engine.extract_features(images)
     assert features.dtype == np.float32 and features.shape == (5, 6, 3)
@@ -470,29 +478,44 @@ def test_patch_features_batch(engine, tmp_path):
     np.testing.assert_array_equal(engine.extract_features(images[..., ::-1], color='BGR'), features)
     np.testing.assert_array_equal(engine.extract_features(list(images[:2])), features[:2])
     single = engine.inference(images[1])
-    assert single['task'] == 'patch_features' and single['shape'] == [6, 3] and single['grid'] == [2, 3]
+    assert single['task'] == 'features' and single['layout'] == 'NPC'
+    assert single['shape'] == [6, 3] and single['grid'] == [2, 3]
     np.testing.assert_array_equal(single['features'], features[1])
+    listed = engine.inference_batch(images)
+    assert len(listed) == 5 and listed[1]['grid'] == [2, 3]
+    np.testing.assert_array_equal(listed[4]['features'], features[4])
     gray = images[..., 0]
     expected = pooled_patches(np.repeat(gray[..., None], 3, axis=3))
     np.testing.assert_allclose(engine.extract_features(gray, color='GRAY'), expected, atol=1e-6)
 
 
-def test_patch_features_resize_other_sizes(engine, tmp_path):
-    engine.load_model(str(write_patch_model(tmp_path/'patches.onnx')))
+def test_one_feature_vector_per_image(engine, tmp_path):
+    engine.load_model(str(write_feature_model(tmp_path/'vector.onnx', layout='NC')))
+    images = np.random.default_rng(6).integers(0, 256, (4, 8, 12, 3), dtype=np.uint8)
+    features = engine.extract_features(images)
+    assert features.shape == (4, 3)
+    np.testing.assert_allclose(features, images.astype(np.float32).mean(axis=(1, 2)) / 255, atol=1e-6)
+    single = engine.inference(images[2])
+    assert single['layout'] == 'NC' and single['shape'] == [3] and 'grid' not in single
+    np.testing.assert_allclose(single['features'], features[2], atol=1e-6)   # batch sums may round differently
+
+
+def test_features_resize_other_sizes(engine, tmp_path):
+    engine.load_model(str(write_feature_model(tmp_path/'grid.onnx')))
     image = np.random.default_rng(4).integers(0, 256, (16, 24, 3), dtype=np.uint8)
     resized = np.asarray(Image.fromarray(image).resize((12, 8), Image.Resampling.BICUBIC))
     np.testing.assert_allclose(engine.extract_features(image[None])[0], pooled_patches(resized[None])[0], atol=1e-6)
 
 
-def test_patch_features_strided_batch_buffer(tmp_path):
+def test_batch_buffer_with_strides(tmp_path):
     import ctypes as ct
     with NativeInference() as native:
-        native.load_model(write_patch_model(tmp_path/'patches.onnx'))
+        native.load_model(write_feature_model(tmp_path/'grid.onnx'))
         # Two 12x8 images inside rows of 16 pixels, with a gap of two rows between images.
         buffer = np.random.default_rng(5).integers(0, 256, (2, 10, 16, 3), dtype=np.uint8)
         result = ct.c_void_p()
         code = native._lib.ci_run_batch(native._handle, buffer.ctypes.data, buffer.nbytes, 12, 8, 16 * 3, 0, 2,
-                                        10 * 16 * 3, None, ct.byref(result))
+                                        10 * 16 * 3, None, 0, None, ct.byref(result))
         assert code == 0, native._lib.ci_last_error()
         try:
             got = native._tensor(result, json.loads(native._lib.ci_result_json(result))['shape'])
@@ -503,43 +526,71 @@ def test_patch_features_strided_batch_buffer(tmp_path):
                                             (0, 0, buffer.nbytes), (5000, 0, buffer.nbytes)]:
             result = ct.c_void_p(1)
             code = native._lib.ci_run_batch(native._handle, buffer.ctypes.data, nbytes, 12, 8, 16 * 3, 0, count,
-                                            image_stride, None, ct.byref(result))
+                                            image_stride, None, 0, None, ct.byref(result))
             assert code != 0 and not result.value
         result = ct.c_void_p(1)
         assert native._lib.ci_run_batch(native._handle, buffer.ctypes.data, buffer.nbytes, 12, 8, 16 * 3, 0, 1, 0,
-                                        b'{"unknown": 1}', ct.byref(result)) != 0
+                                        None, 0, b'{"unknown": 1}', ct.byref(result)) != 0
 
 
-def test_patch_features_fixed_batch_runs_one_image(engine, tmp_path):
-    engine.load_model(str(write_patch_model(tmp_path/'one.onnx', batch=1)))
-    images = np.zeros((2, 8, 12, 3), np.uint8)
-    assert engine.extract_features(images[:1]).shape == (1, 6, 3)
-    with pytest.raises(RuntimeError, match='fixed batch'):
+def test_fixed_batch_feature_model_runs_each_image(engine, tmp_path):
+    engine.load_model(str(write_feature_model(tmp_path/'one.onnx', batch=1)))
+    images = np.random.default_rng(7).integers(0, 256, (3, 8, 12, 3), dtype=np.uint8)
+    np.testing.assert_allclose(engine.extract_features(images), pooled_patches(images), atol=1e-6)
+
+
+def test_batch_classification_matches_single_runs(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'params.onnx', parameters=True)))
+    images = np.random.default_rng(8).integers(0, 256, (3, 16, 24, 3), dtype=np.uint8)
+    params = [[0, 3, 0], [1, 0, 0], {'weight': 0, 'height': 0, 'length': 2}]
+    batch = engine.inference_batch(images, params)
+    assert batch == [engine.inference(image, p) for image, p in zip(images, params)]
+    with pytest.raises(ValueError, match='one parameter vector per image'):
+        engine.inference_batch(images, params[:2])
+    with pytest.raises(RuntimeError, match='features'):
         engine.extract_features(images)
+    engine.load_model(str(write_model(tmp_path/'cam.onnx', activation_map=True)))
+    batch = engine.inference_batch(images, activation_map_class=2)
+    for got, image in zip(batch, images):
+        expected = engine.inference(image, activation_map_class=2)
+        np.testing.assert_array_equal(got[0]['activation_map'], expected[0]['activation_map'])
 
 
-def test_batch_runs_require_patch_feature_models(engine, tmp_path):
-    engine.load_model(str(write_model(tmp_path/'cls.onnx')))
-    with pytest.raises(RuntimeError, match='patch_features'):
-        engine.extract_features(np.zeros((1, 8, 12, 3), np.uint8))
+def test_batch_detection_and_segmentation_match_single_runs(engine, tmp_path):
+    engine.load_model(str(write_sliced_detector(tmp_path/'spot.onnx')))
+    images = np.zeros((3, 64, 64, 3), np.uint8)
+    images[0, 41, 21] = 255
+    images[2, 5, 60] = 255
+    options = dict(tiling={'overlap': 0}, max_detections=5)
+    assert engine.inference_batch(images, **options) == [engine.inference(i, **options) for i in images]
+    engine.load_model(str(write_model(tmp_path/'seg.onnx', 'segmentation')))
+    images = np.random.default_rng(9).integers(0, 256, (2, 17, 25, 3), dtype=np.uint8)
+    for got, image in zip(engine.inference_batch(images, tiling=True), images):
+        expected = engine.inference(image, tiling=True)
+        np.testing.assert_array_equal(got['mask'], expected['mask'])
+        np.testing.assert_array_equal(got['confidence'], expected['confidence'])
+        assert got['task'] == 'segmentation' and got['tiles'] == expected['tiles']
 
 
-@pytest.mark.parametrize('case', ['layout', 'meaning', 'grid', 'unknown', 'no_contract'])
-def test_invalid_patch_feature_models_rejected(engine, tmp_path, case):
+@pytest.mark.parametrize('case', ['layout', 'meaning', 'grid', 'grid_on_vectors', 'rank', 'unknown', 'no_contract'])
+def test_invalid_feature_models_rejected(engine, tmp_path, case):
+    layout = 'NC' if case in ('grid_on_vectors', 'rank') else 'NPC'
     def mutate(c, m):
-        if case == 'layout': c['output_semantics']['layout'] = 'NCP'
-        elif case == 'meaning': c['output_semantics']['features'] = 'logits'
-        elif case == 'grid': c['output_semantics']['grid'] = [2, 2]
-        elif case == 'unknown': c['output_semantics']['scale'] = 1
-        else: c.clear(); c.update(schema_version=None)
+        semantics = c['output_semantics']
+        if case == 'layout': semantics['layout'] = 'NCP'
+        elif case == 'meaning': semantics['features'] = 'logits'
+        elif case == 'grid': semantics['grid'] = [2, 2]
+        elif case == 'grid_on_vectors': semantics['grid'] = [1, 1]
+        elif case == 'rank': semantics['layout'] = 'NPC'
+        elif case == 'unknown': semantics['scale'] = 1
     if case == 'no_contract':
-        path = write_patch_model(tmp_path/'bad.onnx')
+        path = write_feature_model(tmp_path/'bad.onnx')
         model = onnx.load(path)
         del model.metadata_props[:]
-        m = model.metadata_props.add(); m.key = 'dataset_type'; m.value = json.dumps('patch_features')
+        m = model.metadata_props.add(); m.key = 'dataset_type'; m.value = json.dumps('features')
         onnx.save(model, path)
     else:
-        path = write_patch_model(tmp_path/'bad.onnx', mutate=mutate)
+        path = write_feature_model(tmp_path/'bad.onnx', layout=layout, mutate=mutate)
     with pytest.raises((RuntimeError, ValueError)):
         engine.load_model(str(path))
 

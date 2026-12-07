@@ -9,11 +9,11 @@ ONNXメタデータcureco_contractにJSONで保存します。
 | classification | output: float32 [B,C] logits（任意でcam: float32 [B,C,h,w]） | 全クラスのラベル・信頼度（降順。任意で1位の判定根拠マップ） |
 | detection | boxes: float32、labels: int64、scores: float32 | 元画像座標xyxy・ラベル・信頼度 |
 | segmentation | output: float32 [B,C,H,W] logits | 元画像解像度のint32クラスIDマスク |
-| patch_features | features: float32 [B,P,C] | パッチごとのC次元特徴ベクトル（画像あたりP個） |
+| features | features: float32 [B,C]、または [B,P,C] | 画像1枚につき1本のC次元特徴ベクトル、または画像を格子に分けた区画ごとのC次元特徴ベクトル（画像1枚につきP本） |
 
 ONNXは1ファイルで完結している必要があります（外部データファイルには非対応）。
 画像入力はimg_tensor、float32 NCHW、3チャネル、固定のモデル入力高さ・幅です。
-1回の呼び出しは画像1枚です。ただし、バッチ軸を可変にしたpatch_featuresモデルでは、同じ大きさの複数画像を1回の呼び出しで推論できます。分類の補助入力にはparam_tensorを使いSDKからfloat配列を渡します。
+画像は1枚ずつ渡すほか、同じ大きさの複数画像をまとめて渡せます（[まとめて推論](#まとめて推論)）。分類の補助入力にはparam_tensorを使いSDKからfloat配列を渡します。
 簡易アプリは補助入力が必要なモデルを拒否します。
 
 前処理はSDKでRGB、bicubic/antialias stretch resize、1/255スケール、
@@ -39,25 +39,36 @@ mask_policyを指定する場合background_modeはimplicit/explicit、ignore_ind
 値は0以上で正規化しません。SDKは1位クラスの面を取り出し、その最大値で割って0〜1にして返します。
 宣言されていない追加出力、宣言と名前・並びが違う出力は拒否します。宣言のないモデルは従来どおり動作します。
 
-## パッチ特徴（patch_features）
+## 特徴量（features）
 
-モデルが画像を格子状のパッチに分け、パッチごとの特徴ベクトルを返すタスクです。
-たとえば異常検知で、良品画像の特徴と比べるための特徴抽出をSDKで実行するときに使います。
-出力はfeatures（float32 [B,P,C]）の1つだけです。契約のoutput_semanticsには次のように書きます。
+モデルが出力する特徴ベクトルを、SDKがそのまま返すタスクです。類似画像の検索、良品画像との比較による異常検知、クラスタリングなど、特徴量を使う処理をSDKで動かすときに使います。
+出力はfeatures（float32）の1つだけで、形はlayoutで指定します。
+
+| layout | featuresの形 | 内容 |
+| --- | --- | --- |
+| NC | [B,C] | 画像1枚につき1本のC次元特徴ベクトル |
+| NPC | [B,P,C] | 画像を格子に分けた区画ごとのC次元特徴ベクトル（画像1枚につきP本） |
+
+契約のoutput_semanticsには次のように書きます。
 
 ```json
-"output_semantics": {"features": "patch_embeddings", "layout": "NPC", "grid": [16, 16]}
+"output_semantics": {"features": "embeddings", "layout": "NC"}
+"output_semantics": {"features": "embeddings", "layout": "NPC", "grid": [16, 16]}
 ```
 
-layoutにはNPC（画像・パッチ・チャネルの順）を指定します。
-gridはパッチ格子の行数・列数で、省略できます。指定する場合、行数×列数はPと一致させます。
+gridはNPCのときに書ける格子の行数・列数です。書いた場合、行数×列数をPと同じにします。gridは省略できます。
 前処理は他のタスクと同じです（SDKでRGB化、bicubic/antialias stretch resize、1/255スケール、指定時はmean/std正規化）。
 入力画像がモデル入力と同じ大きさなら、resizeで画素値は変わりません（1/255スケールと、指定時の正規化は適用されます）。
-SDKの前処理の後に必要な処理（モデル内部の解像度への拡大など）は、ONNXグラフに含めてください。
-img_tensorの先頭次元（バッチ軸）を固定値ではなく次元名（例："batch"）で宣言したモデルは、複数画像を1回の呼び出しで推論できます（Cはci_run_batch、Pythonはextract_features）。
-バッチ軸を1に固定したモデルでは、1回の呼び出しに画像を1枚だけ渡します（Cはci_runまたは画像数1のci_run_batch、Pythonはinferenceまたは画像数1のextract_features）。2枚以上を渡すとエラーになります。
+SDKの前処理の後に必要な処理（モデル内部の解像度への拡大、特徴の正規化など）は、ONNXグラフに含めます。
 
-具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_patch_modelで生成できます。
+## まとめて推論
+
+同じ大きさの複数画像を、同じ設定で1回の呼び出しにまとめて渡せます（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使えます。
+
+- 特徴量モデルで、img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のセッション実行で推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。
+- 分類・物体検出・セグメンテーションは、1枚ずつの推論と同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
+
+具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_feature_modelで生成できます。
 入力名・dtype・shape、output_semantics、preprocessing、idx_to_classなどを確認できます。
 既存形式の受け付けは限定的です。新しいモデルにはv1契約を明示してください。
 

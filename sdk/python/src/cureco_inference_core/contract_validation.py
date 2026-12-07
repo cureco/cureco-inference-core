@@ -19,7 +19,7 @@ def validate_session_contract(session, expected_task=None):
     if not isinstance(c, dict) or type(c.get('schema_version')) is not int or c['schema_version'] != 1:
         raise ValueError('Unsupported Cureco ONNX contract version')
     task = c.get('task')
-    if task not in ('classification', 'detection', 'segmentation', 'patch_features'):
+    if task not in ('classification', 'detection', 'segmentation', 'features'):
         raise ValueError('Unsupported Cureco ONNX task')
     if expected_task is not None and expected_task != task:
         raise ValueError('ONNX task mismatch')

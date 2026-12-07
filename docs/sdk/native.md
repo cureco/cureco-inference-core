@@ -31,11 +31,13 @@ ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用しま�
 結果JSONとint32 maskはci_result_destroyまで有効で、保持する場合はコピーします。
 判定根拠マップを持つ分類モデルでは、ci_result_activation_mapが1位クラスのfloat32格子（行優先、0〜1）と幅・高さを返します。
 結果JSONにはactivation_map（class_id、width、height）が入ります。持たないモデルではnullと0を返します。
-パッチ特徴モデル（patch_features）のうちバッチ軸が可変のモデルでは、ci_run_batchに同じ大きさの画像をimage_count枚並べたバッファを渡すと、1回の呼び出しでまとめて推論できます。
+同じ大きさの画像をimage_count枚並べたバッファをci_run_batchに渡すと、同じ設定でまとめて推論します。どのタスクでも使え、設定のJSONはci_run_with_optionsと同じです。
 bytesには全画像分のバイト数を指定します。
 先頭を0として、i番目の画像はpixelsからi × image_strideバイト進んだ位置から始まります。image_strideは、ある画像の先頭から次の画像の先頭までのバイト数です。隙間なく並べた場合はheight × stride（strideは1行のバイト数）です。
-バッチ軸を1に固定したモデルでは、ci_run、またはimage_countを1にしたci_run_batchを使います。
-特徴はci_result_tensorで取得します。戻り値はfloat32・行優先の配列で、形は結果JSONのshapeに入っています。要素数はcountが指す変数に書き込まれます。このポインターはci_result_destroyを呼ぶまで有効です。破棄後も使う場合はコピーしてください。
-ci_run_batchとci_result_tensorは0.3.0より後のリリースで追加されましたが、ABIのバージョン（v1）は変わっていません。アプリを0.3.0以前のSDKライブラリと組み合わせて使う可能性がある場合は、GetProcAddress（Windows）またはdlsym（Linux）で両方のシンボルがあることを確認してから呼び出してください。
+補助入力を使う分類モデルでは、paramsに画像ごとの値を画像の順に並べ、param_countに全画像分の個数を指定します。
+分類・物体検出・セグメンテーションの結果JSONは{"task", "images": [...]}で、imagesには画像ごとにci_run_with_optionsと同じ内容が入ります。セグメンテーションのmaskと信頼度、分類の判定根拠マップは、全画像分を画像の順に続けて並べた配列で返します。
+特徴量モデル（features）では、バッチ軸が可変なら全画像を1回のセッション実行で推論します。特徴はci_result_tensorで取得します。戻り値はfloat32・行優先の配列で、形は結果JSONのshape（先頭が画像数）に入っています。要素数はcountが指す変数に書き込まれます。ci_runで1枚を推論した場合は、画像数1の形で返ります。
+ci_result_tensorのポインターはci_result_destroyを呼ぶまで有効です。破棄後も使う場合はコピーしてください。
+ci_run_batchとci_result_tensorは0.4.0で追加した関数で、ABIのバージョン（v1）は同じです。0.3.0以前のSDKライブラリとも組み合わせるアプリでは、GetProcAddress（Windows）またはdlsym（Linux）で両方のシンボルがあることを確かめてから呼び出します。
 戻り値でエラーを確認し、同じスレッドでci_last_errorを読みます。文字列はUTF-8です。
 C++のEngineとResultは破棄時にリソースを解放します。詳細は公開ヘッダーを参照してください。

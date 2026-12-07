@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- Feature models (task `features`): the SDK returns the model's feature vectors as they are,
+  one vector per image (layout `NC`, [B,C]) or one per cell of a grid over the image
+  (layout `NPC`, [B,P,C], optional `grid`). Python `extract_features`, C# `Features`,
+  C `ci_result_tensor`.
+- Batch runs for every task: `ci_run_batch` (Python `inference_batch`, C# `InferBatch`) runs
+  equally sized images with the same options and per-image parameters. Feature models with a
+  dynamic batch axis run all images in one session run.
+- Output validation runs without a per-value allocation, so large outputs are checked faster.
+- The packaged runtime is found under site-packages when the Python package is installed editable.
+- ABI stays v1; only functions were added.
+
 ## 0.3.0
 
 - Execution providers are selected automatically by default: the first available

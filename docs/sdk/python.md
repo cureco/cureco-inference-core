@@ -58,18 +58,25 @@ if heat is not None:
     overlay = Image.fromarray((heat * 255).astype("uint8")).resize(image.size, Image.BILINEAR)
 ```
 
-## パッチ特徴の抽出
+## まとめて推論
 
-パッチ特徴モデル（patch_features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。全画像を1回の推論で処理します。
-バッチ軸を1に固定したモデルでは、Nを1にしてください（2以上を渡すとエラーになります）。
-戻り値はfloat32のnumpy配列で、形は(画像数, パッチ数, チャネル数)です。
+inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、同じ設定でまとめて推論し、画像ごとのinferenceと同じ形の結果をリストで返します。どのタスクでも使え、しきい値やタイル推論などの指定もinferenceと同じです。補助入力を使うモデルでは、paramsに画像ごとの値をリストで渡します。
+
+```python
+results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ごとの結果のリスト
+```
+
+## 特徴量の抽出
+
+特徴量モデル（features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは、全画像を1回の推論で処理します。
+戻り値はfloat32のnumpy配列で、形はモデルのlayoutに従います。NCなら(画像数, チャネル数)、NPCなら(画像数, 区画数, チャネル数)です。
 
 ```python
 crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像のリスト → (N, H, W, 3) uint8
-features = engine.extract_features(crops, color="BGR")      # (N, P, C) float32
+features = engine.extract_features(crops, color="BGR")      # NPC なら (N, P, C) float32
 ```
 
-inference(image)で画像1枚を推論すると、形が(パッチ数, チャネル数)のfeaturesを含む辞書（PatchFeaturesResult）が返ります。モデルがgridを宣言している場合はgridも含みます。
+inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。layoutも含み、モデルがgridを宣言している場合はgridも含みます。
 
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。

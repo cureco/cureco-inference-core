@@ -18,7 +18,7 @@ int main(void) {
         if (ci_result_activation_map(NULL, &w, &h) != NULL || w != 0 || h != 0) return 8;
     }
     result = (ci_result *)1;
-    if (ci_run_batch(NULL, NULL, 0, 0, 0, 0, 0, 1, 0, NULL, &result) == 0 || result != NULL) return 9;
+    if (ci_run_batch(NULL, NULL, 0, 0, 0, 0, 0, 1, 0, NULL, 0, NULL, &result) == 0 || result != NULL) return 9;
     count = 42;
     if (ci_result_tensor(NULL, &count) != NULL || count != 0) return 10;
     ci_result_destroy(NULL); ci_destroy(NULL);

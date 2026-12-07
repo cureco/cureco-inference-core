@@ -49,12 +49,13 @@ class SegmentationResult(TypedDict):
     confidence: NDArray[np.float32]
 
 
-class PatchFeaturesResult(TypedDict, total=False):
-    task: Literal["patch_features"]
-    shape: list[int]                 # [patches, channels]
-    grid: list[int]                  # [rows, cols] of the patch grid, when the model declares it
-    features: NDArray[np.float32]    # (patches, channels)
+class FeaturesResult(TypedDict, total=False):
+    task: Literal["features"]
+    layout: Literal["NC", "NPC"]     # one vector per image, or one per cell of a grid over the image
+    shape: list[int]                 # [channels] or [vectors, channels]
+    grid: list[int]                  # [rows, cols] of the grid, when the model declares it
+    features: NDArray[np.float32]    # (channels,) or (vectors, channels)
 
 
 InferenceResult: TypeAlias = (list[ClassificationResult] | list[DetectionResult] | SegmentationResult |
-                              PatchFeaturesResult)
+                              FeaturesResult)
