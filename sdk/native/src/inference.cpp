@@ -40,7 +40,8 @@ struct ci_result {
     std::vector<float> confidence;
     std::vector<float> activation;
     int32_t activation_width = 0, activation_height = 0;
-    std::vector<Ort::Value> outputs;  // patch features stay in the session's output tensor
+    std::vector<Ort::Value> outputs;  // features of one session run stay in its output tensor
+    std::vector<float> owned_tensor;  // features gathered from several session runs
     const float *tensor = nullptr;
     size_t tensor_size = 0;
 };
@@ -283,7 +284,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
     if (e.task.empty())
         e.task = "classification";
     require(e.task == "classification" || e.task == "detection" || e.task == "segmentation" ||
-                e.task == "patch_features",
+                e.task == "features",
             "Unsupported task");
     bool image_found = false;
     for (size_t i = 0; i < ins.size(); ++i) {
@@ -351,25 +352,27 @@ static void load(ci_engine &e, const char *path, const char *options) {
                 "num_params mismatch");
     }
     auto semantics = e.contract.is_null() ? json() : e.contract.value("output_semantics", json());
-    if (e.task == "patch_features") {
-        // Patch embeddings [B,P,C]: one C-dimensional vector per patch of a grid over the input image.
+    if (e.task == "features") {
+        // Embeddings straight from the model: one vector per image ([B,C], layout "NC") or one vector per
+        // cell of a grid over the image ([B,P,C], layout "NPC", optionally with the grid's [rows, cols]).
         require(e.outputs == std::vector<std::string>{"features"} && outs[0]["dtype"] == "float",
-                "Unsupported patch feature outputs");
+                "Feature models need one float output named features");
         auto shape = e.session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-        require(shape.size() == 3, "Patch features must be [batch, patches, channels]");
-        require(semantics.is_object() && semantics.value("features", json()) == "patch_embeddings" &&
-                    semantics.value("layout", json()) == "NPC",
-                "Unsupported patch feature semantics");
+        require(semantics.is_object() && semantics.value("features", json()) == "embeddings",
+                "Unsupported feature semantics");
+        auto layout = semantics.value("layout", json());
+        require(layout == "NC" || layout == "NPC", "Feature layout must be NC or NPC");
+        require(shape.size() == (layout == "NC" ? 2u : 3u), "Feature output rank does not match the layout");
         for (auto &item : semantics.items())
-            require(item.key() == "features" || item.key() == "layout" || item.key() == "grid",
-                    "Unknown patch feature semantics: " + item.key());
+            require(item.key() == "features" || item.key() == "layout" || (item.key() == "grid" && layout == "NPC"),
+                    "Unknown feature semantics: " + item.key());
         if (semantics.contains("grid")) {
             auto grid = semantics["grid"];
             require(grid.is_array() && grid.size() == 2 && grid[0].is_number_integer() &&
                         grid[1].is_number_integer() && grid[0].get<int64_t>() > 0 && grid[1].get<int64_t>() > 0,
-                    "Invalid patch grid");
+                    "Invalid feature grid");
             require(shape[1] < 0 || grid[0].get<int64_t>() * grid[1].get<int64_t>() == shape[1],
-                    "Patch grid does not match the patch count");
+                    "Feature grid does not match the number of vectors");
         }
     } else if (e.task == "detection") {
         require(e.outputs == std::vector<std::string>{"boxes", "labels", "scores"},
@@ -740,42 +743,63 @@ static void check_buffer(const uint8_t *pixels, size_t bytes, int w, int h, size
     size_t row = product(w, format == 2 ? 1 : 3), offset = product(h - 1, stride);
     require(stride >= row && offset <= bytes && row <= bytes - offset, "Image buffer too small");
 }
-// Patch features of equally sized images in one session run. Image i starts at pixels + i * image_stride.
-static std::unique_ptr<ci_result> run_features(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
-                                               size_t stride, int format, size_t count, size_t image_stride) {
-    require(e.task == "patch_features", "Batch runs support patch_features models only");
+// Checks a buffer of count equally sized images; image i starts at pixels + i * image_stride.
+static void check_images(const uint8_t *pixels, size_t bytes, int w, int h, size_t stride, int format, size_t count,
+                         size_t image_stride) {
     require(count >= 1 && count <= 4096, "Image count must be in [1,4096]");
-    require(count == 1 || e.batch_dynamic, "Model has a fixed batch size of 1");
     check_buffer(pixels, bytes, w, h, stride, format);
     size_t last = product(count - 1, image_stride);
     require(count == 1 || image_stride >= product(h - 1, stride) + product(w, format == 2 ? 1 : 3),
             "Images overlap");
     require(last <= bytes, "Image buffer too small");
     check_buffer(pixels + last, bytes - last, w, h, stride, format);
+}
+// Features of equally sized images: one session run when the batch axis is dynamic, else one per image.
+static std::unique_ptr<ci_result> run_features(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
+                                               size_t stride, int format, size_t count, size_t image_stride) {
+    check_images(pixels, bytes, w, h, stride, format, count, image_stride);
+    size_t per_run = e.batch_dynamic ? count : 1;
     size_t plane = product(product(size_t(e.image_shape[2]), size_t(e.image_shape[3])), 3);
-    std::vector<float> batch(product(plane, count));
-    for (size_t i = 0; i < count; ++i) {
-        auto tensor = preprocess(e, pixels + i * image_stride, w, h, stride, format);
-        std::copy(tensor.begin(), tensor.end(), batch.begin() + i * plane);
-    }
-    std::array<int64_t, 4> shape{static_cast<int64_t>(count), 3, e.image_shape[2], e.image_shape[3]};
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto input = Ort::Value::CreateTensor<float>(memory, batch.data(), batch.size(), shape.data(), 4);
     const char *in_name = e.inputs[0].c_str(), *out_name = e.outputs[0].c_str();
-    auto output = e.session->Run(Ort::RunOptions{nullptr}, &in_name, &input, 1, &out_name, 1);
-    auto dims = output[0].GetTensorTypeAndShapeInfo().GetShape();
-    require(dims.size() == 3 && dims[0] == static_cast<int64_t>(count) && dims[1] > 0 && dims[2] > 0,
-            "Invalid patch feature shape");
-    size_t n = product(product(count, size_t(dims[1])), size_t(dims[2]));
-    auto values = output[0].GetTensorData<float>();
-    for (size_t i = 0; i < n; ++i)
-        require(std::isfinite(values[i]), "Non-finite patch features");
     auto result = std::make_unique<ci_result>();
-    result->tensor = values;
-    result->tensor_size = n;
-    result->outputs = std::move(output);
-    json data = {{"task", e.task}, {"shape", dims}};
+    std::vector<int64_t> dims;
+    for (size_t first = 0; first < count; first += per_run) {
+        std::vector<float> batch(product(plane, per_run));
+        for (size_t i = 0; i < per_run; ++i) {
+            auto tensor = preprocess(e, pixels + (first + i) * image_stride, w, h, stride, format);
+            std::copy(tensor.begin(), tensor.end(), batch.begin() + i * plane);
+        }
+        std::array<int64_t, 4> shape{static_cast<int64_t>(per_run), 3, e.image_shape[2], e.image_shape[3]};
+        auto input = Ort::Value::CreateTensor<float>(memory, batch.data(), batch.size(), shape.data(), 4);
+        auto output = e.session->Run(Ort::RunOptions{nullptr}, &in_name, &input, 1, &out_name, 1);
+        auto got = output[0].GetTensorTypeAndShapeInfo().GetShape();
+        bool valid = got.size() >= 2 && got[0] == static_cast<int64_t>(per_run) &&
+                     (dims.empty() || got.size() == dims.size());
+        for (size_t k = 1; valid && k < got.size(); ++k)
+            valid = got[k] > 0 && (dims.empty() || got[k] == dims[k]);
+        require(valid, "Invalid feature shape");
+        size_t n = per_run;
+        for (size_t k = 1; k < got.size(); ++k)
+            n = product(n, size_t(got[k]));
+        auto values = output[0].GetTensorData<float>();
+        for (size_t i = 0; i < n; ++i)
+            require(std::isfinite(values[i]), "Non-finite features");
+        if (per_run == count) {
+            result->tensor = values;
+            result->tensor_size = n;
+            result->outputs = std::move(output);
+        } else
+            result->owned_tensor.insert(result->owned_tensor.end(), values, values + n);
+        dims = got;
+    }
+    if (per_run != count) {
+        result->tensor = result->owned_tensor.data();
+        result->tensor_size = result->owned_tensor.size();
+    }
+    dims[0] = static_cast<int64_t>(count);
     auto semantics = e.contract.value("output_semantics", json());
+    json data = {{"task", e.task}, {"shape", dims}, {"layout", semantics["layout"]}};
     if (semantics.contains("grid"))
         data["grid"] = semantics["grid"];
     result->text = data.dump();
@@ -786,7 +810,7 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
                                       const RunOptions &options) {
     check_buffer(pixels, bytes, w, h, stride, format);
     int channels = format == 2 ? 1 : 3;
-    if (e.task == "patch_features") {
+    if (e.task == "features") {
         require(!count, "Parameter count mismatch");
         return run_features(e, pixels, bytes, w, h, stride, format, 1, 0);
     }
@@ -931,6 +955,41 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
     result->text = data.dump();
     return result;
 }
+// Several equally sized images with the same options. Feature models run them together (see
+// run_features); other tasks run each image as ci_run_with_options would and the results are joined.
+static std::unique_ptr<ci_result> run_batch(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
+                                            size_t stride, int format, size_t count, size_t image_stride,
+                                            const float *params, size_t param_count, const RunOptions &options) {
+    check_images(pixels, bytes, w, h, stride, format, count, image_stride);
+    if (e.task == "features") {
+        require(!param_count, "Parameter count mismatch");
+        return run_features(e, pixels, bytes, w, h, stride, format, count, image_stride);
+    }
+    size_t per_image = e.has_params ? static_cast<size_t>(e.param_dim) : 0;
+    require(param_count == product(per_image, count) && (!param_count || params), "Parameter count mismatch");
+    auto joined = std::make_unique<ci_result>();
+    json images = json::array();
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset = product(i, image_stride);
+        auto one = run(e, pixels + offset, bytes - offset, w, h, stride, format,
+                       per_image ? params + i * per_image : nullptr, per_image, options);
+        auto data = json::parse(one->text);
+        data.erase("task");
+        images.push_back(std::move(data));
+        joined->mask.insert(joined->mask.end(), one->mask.begin(), one->mask.end());
+        joined->confidence.insert(joined->confidence.end(), one->confidence.begin(), one->confidence.end());
+        if (!one->activation.empty()) {
+            require(joined->activation.empty() || (one->activation_width == joined->activation_width &&
+                                                   one->activation_height == joined->activation_height),
+                    "Activation map size changed between images");
+            joined->activation_width = one->activation_width;
+            joined->activation_height = one->activation_height;
+            joined->activation.insert(joined->activation.end(), one->activation.begin(), one->activation.end());
+        }
+    }
+    joined->text = json({{"task", e.task}, {"images", images}}).dump();
+    return joined;
+}
 uint32_t ci_abi_version(void) { return 1; }
 const char *ci_last_error(void) { return last_error.c_str(); }
 const char *ci_available_providers(void) {
@@ -1035,16 +1094,17 @@ int ci_run_with_options(ci_engine *e, const uint8_t *pixels, size_t bytes, int32
     }
 }
 int ci_run_batch(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, int32_t h, size_t stride,
-                 int32_t format, size_t count, size_t image_stride, const char *options_json, ci_result **out) {
+                 int32_t format, size_t count, size_t image_stride, const float *params, size_t param_count,
+                 const char *options_json, ci_result **out) {
     if (out)
         *out = nullptr;
     try {
         last_error.clear();
         require(e && out, "Null run argument");
-        auto config = json::parse(options_json && *options_json ? options_json : "{}");
-        only_keys(config, {}, "options");
         std::lock_guard<std::mutex> lock(e->mutex);
-        *out = run_features(*e, pixels, bytes, w, h, stride, format, count, image_stride).release();
+        auto options = parse_options(*e, options_json);
+        *out = run_batch(*e, pixels, bytes, w, h, stride, format, count, image_stride, params, param_count, options)
+                   .release();
         return 0;
     } catch (const std::exception &ex) {
         last_error = ex.what();

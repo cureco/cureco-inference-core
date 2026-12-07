@@ -27,7 +27,7 @@ maskは入力画像解像度です。保存時にクラスIDを8bitへ無条件�
 
 大きな画像を1回でモデル入力サイズへ縮めると、小さな対象が数ピクセルに潰れて見えなくなります。
 tilingを指定すると、画像を重なりのある窓に切って窓ごとに推論し、元画像座標へ戻して結合します。
-物体検出と領域分割で使えます。
+物体検出とセグメンテーションで使えます。
 
 ```python
 found = engine.inference(image, tiling={"tile_width": 640, "tile_height": 640, "overlap": 0.2})
@@ -38,16 +38,16 @@ segments = engine.inference(image, tiling=True)  # 窓 = モデル入力サイ�
 | --- | --- | --- |
 | tile_width / tile_height | 契約のextensions.tiling、無ければモデル入力サイズ | 窓の大きさ（元画像ピクセル） |
 | overlap | 0.2 | 隣の窓と重ねる割合（0〜0.9） |
-| include_full_image | 検出はTrue、領域分割はFalse | 画像全体での推論も加える（大きな対象の取りこぼし防止） |
+| include_full_image | 検出はTrue、セグメンテーションはFalse | 画像全体での推論も加える（大きな対象の取りこぼし防止） |
 
 検出は窓の境目で重複した枠を、クラスごとに信頼度の高い順で1つにまとめます。
 merge={"metric": "ios", "threshold": 0.5}で基準を変えられます。
 iosは小さい方の枠に対する重なり、iouは和集合に対する重なりです。
 max_detectionsを指定すると信頼度の高い順に件数を絞ります。
-領域分割は窓が重なる画素でクラス確率を平均します。窓の数だけ推論するので処理時間は増えます。
+セグメンテーションは窓が重なる画素でクラス確率を平均します。窓の数だけ推論するので処理時間は増えます。
 結果にはtilesに実行した窓の数が入ります。
 
-領域分割の結果にはconfidence（numpy.float32、maskと同じ形）が入り、各画素のmaskクラスの確率です。
+セグメンテーションの結果にはconfidence（numpy.float32、maskと同じ形）が入り、各画素のmaskクラスの確率です。
 
 判定根拠マップを持つ分類モデルでは、先頭の結果にactivation_map（numpy.float32、形は(h, w)、0〜1で1が最も強い）が入ります。既定は最上位クラスのマップで、activation_map_class=クラスIDを指定するとそのクラスのマップになります。
 格子は入力画像全体を覆うので、画像サイズへ拡大して重ねます。持たないモデルではキーがありません。
@@ -58,18 +58,25 @@ if heat is not None:
     overlay = Image.fromarray((heat * 255).astype("uint8")).resize(image.size, Image.BILINEAR)
 ```
 
-## パッチ特徴の抽出
+## まとめて推論
 
-パッチ特徴モデル（patch_features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。全画像を1回の推論で処理します。
-バッチ軸を1に固定したモデルでは、Nを1にしてください（2以上を渡すとエラーになります）。
-戻り値はfloat32のnumpy配列で、形は(画像数, パッチ数, チャネル数)です。
+inference_batchに同じ大きさの画像を(N, H, W, 3)のuint8配列、または画像のリストで渡すと、まとめて推論します。戻り値は、1枚ずつinferenceを呼んだときの結果を画像の順に並べたリストです。どのタスクでも使えます。しきい値やタイル推論などはinferenceと同じ引数で指定でき、その指定が全画像に適用されます。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。補助入力を使う分類モデルでは、paramsに画像ごとの値を画像の順にリストで渡します。
+
+```python
+results = engine.inference_batch(images, confidence_threshold=0.5)   # 画像ごとの結果のリスト
+```
+
+## 特徴量の抽出
+
+特徴量の抽出モデル（features）では、全画像の特徴ベクトルを1つのnumpy配列で受け取れるextract_featuresを使えます。extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。バッチ軸が可変のモデルは全画像を1回のモデル実行でまとめて推論し、1に固定したモデルは1枚ずつ順に推論します。
+戻り値はfloat32のnumpy配列で、形はモデルのlayoutに従います。NCなら(画像数, チャネル数)、NPCなら(画像数, 区画数, チャネル数)です。
 
 ```python
 crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像のリスト → (N, H, W, 3) uint8
-features = engine.extract_features(crops, color="BGR")      # (N, P, C) float32
+features = engine.extract_features(crops, color="BGR")      # NPC なら (N, P, C) float32
 ```
 
-inference(image)で画像1枚を推論すると、形が(パッチ数, チャネル数)のfeaturesを含む辞書（PatchFeaturesResult）が返ります。モデルがgridを宣言している場合はgridも含みます。
+inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。辞書にはlayoutも入ります。モデルがgridを宣言している場合はgridも入ります。
 
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
