@@ -57,7 +57,19 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
 CI_API int ci_run_with_options(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_t width,
                                int32_t height, size_t stride, int32_t format, const float *params,
                                size_t param_count, const char *options_json, ci_result **out);
+/* Patch feature models (task "patch_features") only: runs image_count equally sized images in one
+ * session run. Image i starts at pixels + i * image_stride bytes; width, height, stride and format
+ * apply to every image and bytes covers all of them. options_json: null, "" or "{}" (no options yet).
+ * Result JSON: {"task", "shape": [image_count, patches, channels], "grid": [rows, cols] if declared};
+ * the values are read with ci_result_tensor. ci_run on such a model is a batch of one.
+ * ci_run_batch and ci_result_tensor were added after release 0.3.0 without changing the ABI version:
+ * check that both symbols exist before use. */
+CI_API int ci_run_batch(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_t width, int32_t height,
+                        size_t stride, int32_t format, size_t image_count, size_t image_stride,
+                        const char *options_json, ci_result **out);
 CI_API const char *ci_result_json(const ci_result *result);
+/* Patch features as float32, row-major in the JSON "shape"; otherwise null. Owned by the result. */
+CI_API const float *ci_result_tensor(const ci_result *result, size_t *count);
 /* Segmentation mask is int32, row-major, in original image coordinates; otherwise null. */
 CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
 /* Segmentation per-pixel confidence of the mask class, float32 in [0,1], same layout as the mask;

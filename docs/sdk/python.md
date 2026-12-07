@@ -58,6 +58,19 @@ if heat is not None:
     overlay = Image.fromarray((heat * 255).astype("uint8")).resize(image.size, Image.BILINEAR)
 ```
 
+## パッチ特徴の抽出
+
+パッチ特徴モデル（patch_features）では、extract_featuresに同じ大きさの画像を(N, H, W, 3)のuint8配列で渡します。グレースケール画像は(N, H, W)の配列で渡し、color="GRAY"を指定します。同じ大きさの画像のリストでも渡せます。全画像を1回の推論で処理します。
+バッチ軸を1に固定したモデルでは、Nを1にしてください（2以上を渡すとエラーになります）。
+戻り値はfloat32のnumpy配列で、形は(画像数, パッチ数, チャネル数)です。
+
+```python
+crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像のリスト → (N, H, W, 3) uint8
+features = engine.extract_features(crops, color="BGR")      # (N, P, C) float32
+```
+
+inference(image)で画像1枚を推論すると、形が(パッチ数, チャネル数)のfeaturesを含む辞書（PatchFeaturesResult）が返ります。モデルがgridを宣言している場合はgridも含みます。
+
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。
 NumPy画像はuint8、BGR入力はcolor="BGR"を指定します。
 コンテキストマネージャーまたはclose()で解放します。同一エンジンの処理は直列化されます。
