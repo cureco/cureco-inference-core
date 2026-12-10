@@ -284,7 +284,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
     if (e.task.empty())
         e.task = "classification";
     require(e.task == "classification" || e.task == "detection" || e.task == "segmentation" ||
-                e.task == "features",
+                e.task == "instance_segmentation" || e.task == "features",
             "Unsupported task");
     bool image_found = false;
     for (size_t i = 0; i < ins.size(); ++i) {
@@ -386,6 +386,24 @@ static void load(ci_engine &e, const char *path, const char *options) {
                 "Unsupported detection semantics");
         auto nms = e.contract.value("nms", std::string());
         require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
+    } else if (e.task == "instance_segmentation") {
+        // Detections with one mask per object: masks [N,1,h,w] (or [1,N,h,w] with batched boxes), each the
+        // object's probability over its own box, as Mask R-CNN style heads produce them.
+        require(e.outputs == std::vector<std::string>{"boxes", "labels", "scores", "masks"},
+                "Unsupported instance segmentation outputs");
+        require(outs[0]["dtype"] == "float" && outs[1]["dtype"] == "int64" && outs[2]["dtype"] == "float" &&
+                    outs[3]["dtype"] == "float",
+                "Unsupported instance segmentation dtypes");
+        require(semantics == json({{"boxes", "xyxy"},
+                                   {"coordinate_space", "input_image_pixels"},
+                                   {"labels", "zero_based_class_id"},
+                                   {"scores", "confidence"},
+                                   {"masks", "box_probability"}}),
+                "Unsupported instance segmentation semantics");
+        auto nms = e.contract.value("nms", std::string());
+        require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
+        auto shape = e.session->GetOutputTypeInfo(3).GetTensorTypeAndShapeInfo().GetShape();
+        require(shape.size() == 4, "Instance masks must have rank 4");
     } else {
         // Optional declared extension: per-class activation maps [B,C,h,w] next to classification logits.
         // An output is never interpreted unless the contract declares it.
@@ -556,6 +574,7 @@ struct RunOptions {
     size_t max_detections = 0;
     bool sorted = false;
     int64_t activation_class = -1;  // -1: the top class
+    float mask_threshold = 0.5f;    // instance segmentation: mask probability that counts as the object
 };
 static void only_keys(const json &object, std::initializer_list<const char *> allowed, const std::string &where) {
     require(object.is_object(), where + " must be an object");
@@ -567,8 +586,16 @@ static RunOptions parse_options(const ci_engine &e, const char *text) {
     RunOptions o;
     o.sorted = true;
     auto config = json::parse(text && *text ? text : "{}");
-    only_keys(config, {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class"},
+    only_keys(config,
+              {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class", "mask_threshold"},
               "options");
+    if (config.contains("mask_threshold")) {
+        require(e.task == "instance_segmentation", "mask_threshold applies only to instance segmentation");
+        require(config["mask_threshold"].is_number(), "mask_threshold must be a number");
+        o.mask_threshold = config["mask_threshold"].get<float>();
+        require(std::isfinite(o.mask_threshold) && o.mask_threshold > 0 && o.mask_threshold < 1,
+                "mask_threshold must be in (0,1)");
+    }
     if (config.contains("activation_map_class")) {
         require(e.task == "classification" && !e.activation_output.empty(),
                 "activation_map_class requires a model with class activation maps");
@@ -737,6 +764,115 @@ static void detections(ci_engine &e, std::vector<Ort::Value> &output, const Regi
         found.push_back(d);
     }
 }
+// Instances of one image: detections above the threshold, highest confidence first, each mask resampled
+// from its box onto the original image. A pixel belongs to the most confident instance whose mask probability
+// reaches the threshold there. mask holds instance numbers (0 = none, k = the k-th listed instance) and
+// confidence the mask probability of that instance. Instances left without pixels are dropped.
+static json instances(ci_engine &e, std::vector<Ort::Value> &output, int w, int h, const RunOptions &o,
+                      ci_result &result) {
+    auto box_shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
+    bool batched = box_shape.size() == 3;
+    require((box_shape.size() == 2 && box_shape[1] == 4) || (batched && box_shape[0] == 1 && box_shape[2] == 4),
+            "Invalid boxes shape");
+    auto n = box_shape[box_shape.size() - 2];
+    auto expected = batched ? std::vector<int64_t>{1, n} : std::vector<int64_t>{n};
+    require(output[1].GetTensorTypeAndShapeInfo().GetShape() == expected &&
+                output[2].GetTensorTypeAndShapeInfo().GetShape() == expected,
+            "Instance output shape mismatch");
+    auto mask_shape = output[3].GetTensorTypeAndShapeInfo().GetShape();
+    require(mask_shape.size() == 4 && (batched ? mask_shape[0] == 1 && mask_shape[1] == n
+                                               : mask_shape[0] == n && mask_shape[1] == 1) &&
+                mask_shape[2] > 0 && mask_shape[3] > 0 && mask_shape[2] <= 4096 && mask_shape[3] <= 4096,
+            "Invalid instance mask shape");
+    int mh = static_cast<int>(mask_shape[2]), mw = static_cast<int>(mask_shape[3]);
+    size_t mask_plane = product(size_t(mh), size_t(mw));
+    auto boxes = output[0].GetTensorData<float>();
+    auto labels = output[1].GetTensorData<int64_t>();
+    auto scores = output[2].GetTensorData<float>();
+    auto masks = output[3].GetTensorData<float>();
+    for (size_t i = 0, total = product(size_t(n), mask_plane); i < total; ++i)
+        require(std::isfinite(masks[i]) && masks[i] >= -1e-4f && masks[i] <= 1.0001f, "Invalid instance mask values");
+    struct Found {
+        int64_t id;
+        float score;
+        std::array<double, 4> box;
+        size_t index;
+    };
+    std::vector<Found> found;
+    double sx = double(w) / double(e.image_shape[3]), sy = double(h) / double(e.image_shape[2]);
+    for (int64_t i = 0; i < n; ++i) {
+        require(std::isfinite(scores[i]), "Non-finite score");
+        require(scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0, "Invalid detection result");
+        for (int c = 0; c < 4; ++c)
+            require(std::isfinite(boxes[i * 4 + c]), "Non-finite box");
+        if (scores[i] < o.threshold)
+            continue;
+        Found f{labels[i], scores[i], {}, static_cast<size_t>(i)};
+        for (int c = 0; c < 4; ++c)
+            f.box[c] = std::clamp(boxes[i * 4 + c] * (c % 2 ? sy : sx), 0.0, double(c % 2 ? h : w));
+        found.push_back(f);
+    }
+    std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.score > b.score; });
+    if (o.max_detections && found.size() > o.max_detections)
+        found.resize(o.max_detections);
+    size_t pixels_out = product(w, h);
+    result.mask.assign(pixels_out, 0);
+    result.confidence.assign(pixels_out, 0.0f);
+    std::vector<size_t> areas(found.size(), 0);
+    // Bilinear sample of a box-relative mask; the mask is zero outside its grid (half a cell past the box edge
+    // fades to zero), so objects do not end in a hard step at the box border.
+    auto sample = [&](const float *m, double u, double v) {
+        int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(v));
+        double fx = u - x0, fy = v - y0;
+        auto at = [&](int x, int y) -> double {
+            return x < 0 || y < 0 || x >= mw || y >= mh ? 0.0 : double(m[size_t(y) * mw + x]);
+        };
+        return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) +
+               (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+    };
+    for (size_t k = 0; k < found.size(); ++k) {
+        auto &f = found[k];
+        double bw = f.box[2] - f.box[0], bh = f.box[3] - f.box[1];
+        if (bw <= 0 || bh <= 0)
+            continue;
+        const float *m = masks + f.index * mask_plane;
+        int x_begin = std::max(0, static_cast<int>(std::floor(f.box[0]))),
+            x_end = std::min(w, static_cast<int>(std::ceil(f.box[2]))),
+            y_begin = std::max(0, static_cast<int>(std::floor(f.box[1]))),
+            y_end = std::min(h, static_cast<int>(std::ceil(f.box[3])));
+        for (int y = y_begin; y < y_end; ++y) {
+            double v = (y + 0.5 - f.box[1]) / bh * mh - 0.5;
+            for (int x = x_begin; x < x_end; ++x) {
+                size_t target = size_t(y) * w + x;
+                if (result.mask[target])
+                    continue;
+                double p = sample(m, (x + 0.5 - f.box[0]) / bw * mw - 0.5, v);
+                if (p >= o.mask_threshold) {
+                    result.mask[target] = static_cast<int32_t>(k + 1);
+                    result.confidence[target] = static_cast<float>(std::min(p, 1.0));
+                    ++areas[k];
+                }
+            }
+        }
+    }
+    std::vector<int32_t> number(found.size() + 1, 0);
+    json list = json::array();
+    for (size_t k = 0; k < found.size(); ++k) {
+        if (!areas[k])
+            continue;
+        number[k + 1] = static_cast<int32_t>(list.size() + 1);
+        auto &f = found[k];
+        list.push_back({{"instance_id", number[k + 1]},
+                        {"class_id", f.id},
+                        {"label", label(e, f.id)},
+                        {"confidence", f.score},
+                        {"box", f.box},
+                        {"area", areas[k]}});
+    }
+    for (auto &value : result.mask)
+        value = number[static_cast<size_t>(value)];
+    return list;
+}
 static void check_buffer(const uint8_t *pixels, size_t bytes, int w, int h, size_t stride, int format) {
     require(pixels && w > 0 && h > 0 && w <= 32768 && h <= 32768 && format >= 0 && format <= 2,
             "Invalid image buffer/format");
@@ -871,6 +1007,13 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
                                           {"label", label(e, d.id)},
                                           {"confidence", d.score},
                                           {"box", d.box}});
+        data["coordinate_space"] = "original_image_pixels";
+    } else if (e.task == "instance_segmentation") {
+        auto output = infer(e, pixels, w, h, stride, format, params, count);
+        data["instances"] = instances(e, output, w, h, options, *result);
+        data["width"] = w;
+        data["height"] = h;
+        data["classes"] = e.classes;
         data["coordinate_space"] = "original_image_pixels";
     } else {
         size_t pixels_out = product(w, h);
