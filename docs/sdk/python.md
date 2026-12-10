@@ -88,12 +88,12 @@ crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像の
 features = engine.extract_features(crops, color="BGR")      # NPC なら (N, P, C) float32
 ```
 
-異常検知モデル（anomaly）では、inference(image)が辞書（AnomalyResult）を返します。scoreが画像の異常スコア、thresholdが判定に使ったしきい値、anomalousが異常と判定したかどうか（score ≥ threshold）、anomaly_mapが0〜1の異常マップ（numpy.float32、形は(縮めた画像の高さ, 幅)、1が最も異常）です。anomaly_threshold=値を指定すると、モデルに記録されたしきい値の代わりにその値で判定します。
+異常検知モデル（anomaly）では、inference(image)がAnomalyResult型の辞書を返します。辞書にはscore（異常スコア）・threshold（判定に使ったしきい値）・anomalous（異常と判定したかどうか）・tiles（モデルに渡したタイルの数）・anomaly_map（異常マップのnumpy配列。dtypeはfloat32、形は(高さ, 幅)、値は0〜1。契約のimage_scaleで縮小した後の画像と同じ大きさ）が入ります。値が大きいほど異常の度合いが高いことを表します。0〜1への変換方法は[モデル契約と拡張](model-contract.md)の「異常検知（anomaly）」を参照してください。inference(image, anomaly_threshold=0.5)のように0より大きい値を指定すると、契約のthresholdの代わりにその値を、判定と異常マップの0〜1への変換に使います。
 
 ```python
-result = engine.inference(image, color="BGR")
+result = engine.inference(image, color="BGR")   # OpenCVで読んだBGR画像
 print(result["anomalous"], result["score"], result["threshold"])
-heat = result["anomaly_map"]          # 元画像の大きさに引き伸ばして重ねる
+heat = result["anomaly_map"]   # 縮小後の画像の大きさ。重ねるときは元画像の大きさに拡大する
 ```
 
 inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。辞書にはlayoutも入ります。モデルがgridを宣言している場合はgridも入ります。
