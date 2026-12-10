@@ -3,7 +3,7 @@
   #error PublishDir must point to the reviewed publish directory
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 [Setup]
 AppId={{780F17DA-8300-458F-B2B3-50ADC2755431}

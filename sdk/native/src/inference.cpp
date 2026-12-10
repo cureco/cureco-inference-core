@@ -17,9 +17,20 @@
 #include <vector>
 using json = nlohmann::json;
 static thread_local std::string last_error;
+// The const char * overload keeps checks inside per-value loops free of string allocations.
+static void require(bool ok, const char *message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
 static void require(bool ok, const std::string &message) {
     if (!ok)
         throw std::runtime_error(message);
+}
+static void only_keys(const json &object, std::initializer_list<const char *> allowed, const std::string &where) {
+    require(object.is_object(), where + " must be an object");
+    for (auto &item : object.items())
+        require(std::any_of(allowed.begin(), allowed.end(), [&](const char *k) { return item.key() == k; }),
+                "Unknown option: " + where + "." + item.key());
 }
 static Ort::Env &environment() {
     static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "Cureco");
@@ -35,6 +46,10 @@ struct ci_result {
     std::vector<float> confidence;
     std::vector<float> activation;
     int32_t activation_width = 0, activation_height = 0;
+    std::vector<Ort::Value> outputs;  // features of one session run stay in its output tensor
+    std::vector<float> owned_tensor;  // features gathered from several session runs
+    const float *tensor = nullptr;
+    size_t tensor_size = 0;
 };
 struct ci_engine {
     std::unique_ptr<Ort::Session> session;
@@ -46,7 +61,12 @@ struct ci_engine {
     std::vector<int64_t> image_shape;
     int64_t param_dim = 0;
     bool has_params = false;
+    bool batch_dynamic = false;
     int tile_width = 0, tile_height = 0;
+    // Anomaly models (task "anomaly"): how a whole image is scanned with the model's tiles.
+    double anomaly_scale = 1.0, anomaly_threshold = 0.0;
+    int anomaly_stride = 0;
+    int64_t anomaly_top_k = 1, grid_rows = 0, grid_cols = 0;
     std::array<float, 3> mean{0, 0, 0}, stddev{1, 1, 1};
     std::mutex mutex;
 };
@@ -273,7 +293,8 @@ static void load(ci_engine &e, const char *path, const char *options) {
         require(e.task == "classification" || e.task.empty(), "Detection/segmentation require a v1 contract");
     if (e.task.empty())
         e.task = "classification";
-    require(e.task == "classification" || e.task == "detection" || e.task == "segmentation",
+    require(e.task == "classification" || e.task == "detection" || e.task == "segmentation" ||
+                e.task == "instance_segmentation" || e.task == "features" || e.task == "anomaly",
             "Unsupported task");
     bool image_found = false;
     for (size_t i = 0; i < ins.size(); ++i) {
@@ -287,6 +308,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
                     "Expected single-image RGB NCHW input");
             require(shape[2] <= 32768 && shape[3] <= 32768, "Model image dimensions exceed SDK limit");
             e.image_shape = {1, 3, shape[2], shape[3]};
+            e.batch_dynamic = shape[0] < 0;
             image_found = true;
         } else {
             require(e.task == "classification" && name == "param_tensor" && shape.size() == 2 &&
@@ -340,7 +362,70 @@ static void load(ci_engine &e, const char *path, const char *options) {
                 "num_params mismatch");
     }
     auto semantics = e.contract.is_null() ? json() : e.contract.value("output_semantics", json());
-    if (e.task == "detection") {
+    if (e.task == "features") {
+        // Embeddings straight from the model: one vector per image ([B,C], layout "NC") or one vector per
+        // cell of a grid over the image ([B,P,C], layout "NPC", optionally with the grid's [rows, cols]).
+        require(e.outputs == std::vector<std::string>{"features"} && outs[0]["dtype"] == "float",
+                "Feature models need one float output named features");
+        auto shape = e.session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        require(semantics.is_object() && semantics.value("features", json()) == "embeddings",
+                "Unsupported feature semantics");
+        auto layout = semantics.value("layout", json());
+        require(layout == "NC" || layout == "NPC", "Feature layout must be NC or NPC");
+        require(shape.size() == (layout == "NC" ? 2u : 3u), "Feature output rank does not match the layout");
+        for (auto &item : semantics.items())
+            require(item.key() == "features" || item.key() == "layout" || (item.key() == "grid" && layout == "NPC"),
+                    "Unknown feature semantics: " + item.key());
+        if (semantics.contains("grid")) {
+            auto grid = semantics["grid"];
+            require(grid.is_array() && grid.size() == 2 && grid[0].is_number_integer() &&
+                        grid[1].is_number_integer() && grid[0].get<int64_t>() > 0 && grid[1].get<int64_t>() > 0,
+                    "Invalid feature grid");
+            require(shape[1] < 0 || grid[0].get<int64_t>() * grid[1].get<int64_t>() == shape[1],
+                    "Feature grid does not match the number of vectors");
+        }
+    } else if (e.task == "anomaly") {
+        // Patch distances to a memory of normal images: [B,rows,cols] per input tile. The contract's
+        // extensions.anomaly_scan tells how a whole image is scanned and scored (see run_anomaly).
+        require(!e.has_params, "Anomaly models take no auxiliary input");
+        require(e.outputs == std::vector<std::string>{"anomaly_map"} && outs[0]["dtype"] == "float",
+                "Anomaly models need one float output named anomaly_map");
+        auto shape = e.session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        require(shape.size() == 3, "anomaly_map must be [batch, rows, cols]");
+        require(semantics.is_object() && semantics.size() == 2 &&
+                    semantics.value("anomaly_map", json()) == "patch_distance" && semantics.contains("grid"),
+                "Unsupported anomaly semantics");
+        auto grid = semantics["grid"];
+        require(grid.is_array() && grid.size() == 2 && grid[0].is_number_integer() && grid[1].is_number_integer() &&
+                    grid[0].get<int64_t>() > 0 && grid[1].get<int64_t>() > 0 && grid[0].get<int64_t>() <= 4096 &&
+                    grid[1].get<int64_t>() <= 4096,
+                "Invalid anomaly grid");
+        e.grid_rows = grid[0].get<int64_t>();
+        e.grid_cols = grid[1].get<int64_t>();
+        require((shape[1] < 0 || shape[1] == e.grid_rows) && (shape[2] < 0 || shape[2] == e.grid_cols),
+                "Anomaly grid does not match anomaly_map");
+        auto extensions = e.contract.value("extensions", json::object());
+        require(extensions.is_object() && extensions.contains("anomaly_scan"), "Anomaly models need extensions.anomaly_scan");
+        auto scan = extensions["anomaly_scan"];
+        only_keys(scan, {"image_scale", "tile_stride", "score", "top_k", "threshold"}, "anomaly_scan");
+        require(scan.value("score", json()) == "top_k_mean", "anomaly_scan.score must be top_k_mean");
+        require(scan.contains("image_scale") && scan["image_scale"].is_number() &&
+                    scan["image_scale"].get<double>() > 0 && scan["image_scale"].get<double>() <= 1,
+                "anomaly_scan.image_scale must be in (0,1]");
+        e.anomaly_scale = scan["image_scale"].get<double>();
+        int tile = static_cast<int>(std::min(e.image_shape[2], e.image_shape[3]));
+        require(scan.contains("tile_stride") && scan["tile_stride"].is_number_integer() &&
+                    scan["tile_stride"].get<int64_t>() >= 1 && scan["tile_stride"].get<int64_t>() <= tile,
+                "anomaly_scan.tile_stride must be an integer in [1, tile size]");
+        e.anomaly_stride = scan["tile_stride"].get<int>();
+        require(scan.contains("top_k") && scan["top_k"].is_number_integer() && scan["top_k"].get<int64_t>() >= 1,
+                "anomaly_scan.top_k must be a positive integer");
+        e.anomaly_top_k = scan["top_k"].get<int64_t>();
+        require(scan.contains("threshold") && scan["threshold"].is_number() &&
+                    std::isfinite(scan["threshold"].get<double>()) && scan["threshold"].get<double>() > 0,
+                "anomaly_scan.threshold must be a positive number");
+        e.anomaly_threshold = scan["threshold"].get<double>();
+    } else if (e.task == "detection") {
         require(e.outputs == std::vector<std::string>{"boxes", "labels", "scores"},
                 "Unsupported detection outputs");
         require(outs[0]["dtype"] == "float" && outs[1]["dtype"] == "int64" && outs[2]["dtype"] == "float",
@@ -352,6 +437,24 @@ static void load(ci_engine &e, const char *path, const char *options) {
                 "Unsupported detection semantics");
         auto nms = e.contract.value("nms", std::string());
         require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
+    } else if (e.task == "instance_segmentation") {
+        // Detections with one mask per object: masks [N,1,h,w] (or [1,N,h,w] with batched boxes), each the
+        // object's probability over its own box, as Mask R-CNN style heads produce them.
+        require(e.outputs == std::vector<std::string>{"boxes", "labels", "scores", "masks"},
+                "Unsupported instance segmentation outputs");
+        require(outs[0]["dtype"] == "float" && outs[1]["dtype"] == "int64" && outs[2]["dtype"] == "float" &&
+                    outs[3]["dtype"] == "float",
+                "Unsupported instance segmentation dtypes");
+        require(semantics == json({{"boxes", "xyxy"},
+                                   {"coordinate_space", "input_image_pixels"},
+                                   {"labels", "zero_based_class_id"},
+                                   {"scores", "confidence"},
+                                   {"masks", "box_probability"}}),
+                "Unsupported instance segmentation semantics");
+        auto nms = e.contract.value("nms", std::string());
+        require(nms == "inside_graph" || nms == "not_applied", "Unknown NMS policy");
+        auto shape = e.session->GetOutputTypeInfo(3).GetTensorTypeAndShapeInfo().GetShape();
+        require(shape.size() == 4, "Instance masks must have rank 4");
     } else {
         // Optional declared extension: per-class activation maps [B,C,h,w] next to classification logits.
         // An output is never interpreted unless the contract declares it.
@@ -522,19 +625,31 @@ struct RunOptions {
     size_t max_detections = 0;
     bool sorted = false;
     int64_t activation_class = -1;  // -1: the top class
+    double anomaly_threshold = -1;  // < 0: the threshold in the model's contract
+    float mask_threshold = 0.5f;    // instance segmentation: mask probability that counts as the object
 };
-static void only_keys(const json &object, std::initializer_list<const char *> allowed, const std::string &where) {
-    require(object.is_object(), where + " must be an object");
-    for (auto &item : object.items())
-        require(std::any_of(allowed.begin(), allowed.end(), [&](const char *k) { return item.key() == k; }),
-                "Unknown option: " + where + "." + item.key());
-}
 static RunOptions parse_options(const ci_engine &e, const char *text) {
     RunOptions o;
     o.sorted = true;
     auto config = json::parse(text && *text ? text : "{}");
-    only_keys(config, {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class"},
+    only_keys(config,
+              {"confidence_threshold", "tiling", "merge", "max_detections", "activation_map_class",
+               "mask_threshold", "anomaly_threshold"},
               "options");
+    if (config.contains("anomaly_threshold")) {
+        require(e.task == "anomaly", "anomaly_threshold applies only to anomaly models");
+        require(config["anomaly_threshold"].is_number() && std::isfinite(config["anomaly_threshold"].get<double>()) &&
+                    config["anomaly_threshold"].get<double>() > 0,
+                "anomaly_threshold must be a positive number");
+        o.anomaly_threshold = config["anomaly_threshold"].get<double>();
+    }
+    if (config.contains("mask_threshold")) {
+        require(e.task == "instance_segmentation", "mask_threshold applies only to instance segmentation");
+        require(config["mask_threshold"].is_number(), "mask_threshold must be a number");
+        o.mask_threshold = config["mask_threshold"].get<float>();
+        require(std::isfinite(o.mask_threshold) && o.mask_threshold > 0 && o.mask_threshold < 1,
+                "mask_threshold must be in (0,1)");
+    }
     if (config.contains("activation_map_class")) {
         require(e.task == "classification" && !e.activation_output.empty(),
                 "activation_map_class requires a model with class activation maps");
@@ -703,14 +818,398 @@ static void detections(ci_engine &e, std::vector<Ort::Value> &output, const Regi
         found.push_back(d);
     }
 }
+// Instances of one image: detections above the threshold, highest confidence first, each mask resampled
+// from its box onto the original image. A pixel belongs to the most confident instance whose mask probability
+// reaches the threshold there. mask holds instance numbers (0 = none, k = the k-th listed instance) and
+// confidence the mask probability of that instance. Instances left without pixels are dropped.
+static json instances(ci_engine &e, std::vector<Ort::Value> &output, int w, int h, const RunOptions &o,
+                      ci_result &result) {
+    auto box_shape = output[0].GetTensorTypeAndShapeInfo().GetShape();
+    bool batched = box_shape.size() == 3;
+    require((box_shape.size() == 2 && box_shape[1] == 4) || (batched && box_shape[0] == 1 && box_shape[2] == 4),
+            "Invalid boxes shape");
+    auto n = box_shape[box_shape.size() - 2];
+    auto expected = batched ? std::vector<int64_t>{1, n} : std::vector<int64_t>{n};
+    require(output[1].GetTensorTypeAndShapeInfo().GetShape() == expected &&
+                output[2].GetTensorTypeAndShapeInfo().GetShape() == expected,
+            "Instance output shape mismatch");
+    auto mask_shape = output[3].GetTensorTypeAndShapeInfo().GetShape();
+    require(mask_shape.size() == 4 && (batched ? mask_shape[0] == 1 && mask_shape[1] == n
+                                               : mask_shape[0] == n && mask_shape[1] == 1) &&
+                mask_shape[2] > 0 && mask_shape[3] > 0 && mask_shape[2] <= 4096 && mask_shape[3] <= 4096,
+            "Invalid instance mask shape");
+    int mh = static_cast<int>(mask_shape[2]), mw = static_cast<int>(mask_shape[3]);
+    size_t mask_plane = product(size_t(mh), size_t(mw));
+    auto boxes = output[0].GetTensorData<float>();
+    auto labels = output[1].GetTensorData<int64_t>();
+    auto scores = output[2].GetTensorData<float>();
+    auto masks = output[3].GetTensorData<float>();
+    for (size_t i = 0, total = product(size_t(n), mask_plane); i < total; ++i)
+        require(std::isfinite(masks[i]) && masks[i] >= -1e-4f && masks[i] <= 1.0001f, "Invalid instance mask values");
+    struct Found {
+        int64_t id;
+        float score;
+        std::array<double, 4> box;
+        size_t index;
+    };
+    std::vector<Found> found;
+    double sx = double(w) / double(e.image_shape[3]), sy = double(h) / double(e.image_shape[2]);
+    for (int64_t i = 0; i < n; ++i) {
+        require(std::isfinite(scores[i]), "Non-finite score");
+        require(scores[i] >= 0 && scores[i] <= 1 && labels[i] >= 0, "Invalid detection result");
+        for (int c = 0; c < 4; ++c)
+            require(std::isfinite(boxes[i * 4 + c]), "Non-finite box");
+        if (scores[i] < o.threshold)
+            continue;
+        Found f{labels[i], scores[i], {}, static_cast<size_t>(i)};
+        for (int c = 0; c < 4; ++c)
+            f.box[c] = std::clamp(boxes[i * 4 + c] * (c % 2 ? sy : sx), 0.0, double(c % 2 ? h : w));
+        found.push_back(f);
+    }
+    std::stable_sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.score > b.score; });
+    if (o.max_detections && found.size() > o.max_detections)
+        found.resize(o.max_detections);
+    size_t pixels_out = product(w, h);
+    result.mask.assign(pixels_out, 0);
+    result.confidence.assign(pixels_out, 0.0f);
+    std::vector<size_t> areas(found.size(), 0);
+    // Bilinear sample of a box-relative mask; the mask is zero outside its grid (half a cell past the box edge
+    // fades to zero), so objects do not end in a hard step at the box border.
+    auto sample = [&](const float *m, double u, double v) {
+        int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(v));
+        double fx = u - x0, fy = v - y0;
+        auto at = [&](int x, int y) -> double {
+            return x < 0 || y < 0 || x >= mw || y >= mh ? 0.0 : double(m[size_t(y) * mw + x]);
+        };
+        return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) +
+               (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+    };
+    for (size_t k = 0; k < found.size(); ++k) {
+        auto &f = found[k];
+        double bw = f.box[2] - f.box[0], bh = f.box[3] - f.box[1];
+        if (bw <= 0 || bh <= 0)
+            continue;
+        const float *m = masks + f.index * mask_plane;
+        int x_begin = std::max(0, static_cast<int>(std::floor(f.box[0]))),
+            x_end = std::min(w, static_cast<int>(std::ceil(f.box[2]))),
+            y_begin = std::max(0, static_cast<int>(std::floor(f.box[1]))),
+            y_end = std::min(h, static_cast<int>(std::ceil(f.box[3])));
+        for (int y = y_begin; y < y_end; ++y) {
+            double v = (y + 0.5 - f.box[1]) / bh * mh - 0.5;
+            for (int x = x_begin; x < x_end; ++x) {
+                size_t target = size_t(y) * w + x;
+                if (result.mask[target])
+                    continue;
+                double p = sample(m, (x + 0.5 - f.box[0]) / bw * mw - 0.5, v);
+                if (p >= o.mask_threshold) {
+                    result.mask[target] = static_cast<int32_t>(k + 1);
+                    result.confidence[target] = static_cast<float>(std::min(p, 1.0));
+                    ++areas[k];
+                }
+            }
+        }
+    }
+    std::vector<int32_t> number(found.size() + 1, 0);
+    json list = json::array();
+    for (size_t k = 0; k < found.size(); ++k) {
+        if (!areas[k])
+            continue;
+        number[k + 1] = static_cast<int32_t>(list.size() + 1);
+        auto &f = found[k];
+        list.push_back({{"instance_id", number[k + 1]},
+                        {"class_id", f.id},
+                        {"label", label(e, f.id)},
+                        {"confidence", f.score},
+                        {"box", f.box},
+                        {"area", areas[k]}});
+    }
+    for (auto &value : result.mask)
+        value = number[static_cast<size_t>(value)];
+    return list;
+}
+static void check_buffer(const uint8_t *pixels, size_t bytes, int w, int h, size_t stride, int format) {
+    require(pixels && w > 0 && h > 0 && w <= 32768 && h <= 32768 && format >= 0 && format <= 2,
+            "Invalid image buffer/format");
+    size_t row = product(w, format == 2 ? 1 : 3), offset = product(h - 1, stride);
+    require(stride >= row && offset <= bytes && row <= bytes - offset, "Image buffer too small");
+}
+// Checks a buffer of count equally sized images; image i starts at pixels + i * image_stride.
+static void check_images(const uint8_t *pixels, size_t bytes, int w, int h, size_t stride, int format, size_t count,
+                         size_t image_stride) {
+    require(count >= 1 && count <= 4096, "Image count must be in [1,4096]");
+    check_buffer(pixels, bytes, w, h, stride, format);
+    size_t last = product(count - 1, image_stride);
+    require(count == 1 || image_stride >= product(h - 1, stride) + product(w, format == 2 ? 1 : 3),
+            "Images overlap");
+    require(last <= bytes, "Image buffer too small");
+    check_buffer(pixels + last, bytes - last, w, h, stride, format);
+}
+// Features of equally sized images: one session run when the batch axis is dynamic, else one per image.
+static std::unique_ptr<ci_result> run_features(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
+                                               size_t stride, int format, size_t count, size_t image_stride) {
+    check_images(pixels, bytes, w, h, stride, format, count, image_stride);
+    size_t per_run = e.batch_dynamic ? count : 1;
+    size_t plane = product(product(size_t(e.image_shape[2]), size_t(e.image_shape[3])), 3);
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const char *in_name = e.inputs[0].c_str(), *out_name = e.outputs[0].c_str();
+    auto result = std::make_unique<ci_result>();
+    std::vector<int64_t> dims;
+    for (size_t first = 0; first < count; first += per_run) {
+        std::vector<float> batch(product(plane, per_run));
+        for (size_t i = 0; i < per_run; ++i) {
+            auto tensor = preprocess(e, pixels + (first + i) * image_stride, w, h, stride, format);
+            std::copy(tensor.begin(), tensor.end(), batch.begin() + i * plane);
+        }
+        std::array<int64_t, 4> shape{static_cast<int64_t>(per_run), 3, e.image_shape[2], e.image_shape[3]};
+        auto input = Ort::Value::CreateTensor<float>(memory, batch.data(), batch.size(), shape.data(), 4);
+        auto output = e.session->Run(Ort::RunOptions{nullptr}, &in_name, &input, 1, &out_name, 1);
+        auto got = output[0].GetTensorTypeAndShapeInfo().GetShape();
+        bool valid = got.size() >= 2 && got[0] == static_cast<int64_t>(per_run) &&
+                     (dims.empty() || got.size() == dims.size());
+        for (size_t k = 1; valid && k < got.size(); ++k)
+            valid = got[k] > 0 && (dims.empty() || got[k] == dims[k]);
+        require(valid, "Invalid feature shape");
+        size_t n = per_run;
+        for (size_t k = 1; k < got.size(); ++k)
+            n = product(n, size_t(got[k]));
+        auto values = output[0].GetTensorData<float>();
+        for (size_t i = 0; i < n; ++i)
+            require(std::isfinite(values[i]), "Non-finite features");
+        if (per_run == count) {
+            result->tensor = values;
+            result->tensor_size = n;
+            result->outputs = std::move(output);
+        } else
+            result->owned_tensor.insert(result->owned_tensor.end(), values, values + n);
+        dims = got;
+    }
+    if (per_run != count) {
+        result->tensor = result->owned_tensor.data();
+        result->tensor_size = result->owned_tensor.size();
+    }
+    dims[0] = static_cast<int64_t>(count);
+    auto semantics = e.contract.value("output_semantics", json());
+    json data = {{"task", e.task}, {"shape", dims}, {"layout", semantics["layout"]}};
+    if (semantics.contains("grid"))
+        data["grid"] = semantics["grid"];
+    result->text = data.dump();
+    return result;
+}
+// ---- Anomaly models (task "anomaly") ----
+// The image is converted to RGB, shrunk by anomaly_scan.image_scale with pixel-area averaging, and
+// covered by model-sized tiles every tile_stride pixels (the last row and column of tiles are aligned
+// to the far edges). Each tile gives a grid of patch distances. The image score is the mean of the
+// top_k largest distances of all tiles; the image is anomalous when the score reaches the threshold.
+// The anomaly map is the per-pixel average of the tile grids (bilinear, pixel centers aligned), shown
+// on a 0..1 scale from the image's median distance to the larger of its maximum and the threshold.
+static std::vector<uint8_t> to_rgb(const uint8_t *src, int w, int h, size_t stride, int format) {
+    std::vector<uint8_t> rgb(product(product(w, h), 3));
+    int channels = format == 2 ? 1 : 3;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int c = 0; c < 3; ++c) {
+                int sc = format == 2 ? 0 : format == 1 ? 2 - c : c;
+                rgb[(size_t(y) * w + x) * 3 + c] = src[size_t(y) * stride + size_t(x) * channels + sc];
+            }
+    return rgb;
+}
+struct AreaTap {
+    int index;
+    double weight;
+};
+// Source pixels covering each target pixel, weighted by covered length (normalized at the borders).
+static std::vector<std::vector<AreaTap>> area_taps(int from, int to, double scale) {
+    std::vector<std::vector<AreaTap>> taps(static_cast<size_t>(to));
+    for (int d = 0; d < to; ++d) {
+        double a = d * scale, b = std::min((d + 1) * scale, static_cast<double>(from));
+        double cell = b - a;
+        require(cell > 0, "Invalid area resize");
+        for (int s = static_cast<int>(std::floor(a)); s < from && s < b; ++s) {
+            double covered = std::min<double>(s + 1, b) - std::max<double>(s, a);
+            if (covered > 1e-9)
+                taps[d].push_back({s, covered / cell});
+        }
+    }
+    return taps;
+}
+// Pixel-area downscaling of RGB pixels by factor (0,1]. An integer reduction averages whole blocks with
+// rounding half up; other factors weight the covered source pixels and round to nearest.
+static std::vector<uint8_t> resize_area(const std::vector<uint8_t> &src, int w, int h, double factor, int &tw,
+                                        int &th) {
+    tw = std::max(1, static_cast<int>(std::lrint(w * factor)));
+    th = std::max(1, static_cast<int>(std::lrint(h * factor)));
+    if (tw == w && th == h)
+        return src;
+    double scale = 1.0 / factor;
+    int k = static_cast<int>(std::lround(scale));
+    std::vector<uint8_t> out(product(product(tw, th), 3));
+    if (std::abs(scale - k) < 1e-9 && size_t(tw) * k <= size_t(w) && size_t(th) * k <= size_t(h)) {
+        int area = k * k;
+        for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int dy = 0; dy < k; ++dy)
+                        for (int dx = 0; dx < k; ++dx)
+                            sum += src[((size_t(y) * k + dy) * w + size_t(x) * k + dx) * 3 + c];
+                    out[(size_t(y) * tw + x) * 3 + c] = static_cast<uint8_t>((sum + area / 2) / area);
+                }
+        return out;
+    }
+    auto tx = area_taps(w, tw, scale), ty = area_taps(h, th, scale);
+    std::vector<double> row(product(tw, 3));
+    for (int y = 0; y < th; ++y) {
+        std::fill(row.begin(), row.end(), 0.0);
+        for (auto &vy : ty[y])
+            for (int x = 0; x < tw; ++x)
+                for (auto &vx : tx[x])
+                    for (int c = 0; c < 3; ++c)
+                        row[size_t(x) * 3 + c] +=
+                            vy.weight * vx.weight * src[(size_t(vy.index) * w + vx.index) * 3 + c];
+        for (size_t i = 0; i < row.size(); ++i)
+            out[size_t(y) * tw * 3 + i] = static_cast<uint8_t>(std::clamp<long>(std::lrint(row[i]), 0, 255));
+    }
+    return out;
+}
+static std::vector<int> scan_starts(int length, int tile, int stride) {
+    std::vector<int> starts;
+    for (int s = 0; s <= length - tile; s += stride)
+        starts.push_back(s);
+    if (starts.back() != length - tile)
+        starts.push_back(length - tile);
+    return starts;
+}
+// Bilinear sampling positions (pixel centers aligned, clamped at the edges) of a grid of n cells over size pixels.
+static void linear_taps(int n, int size, std::vector<int> &index, std::vector<float> &frac) {
+    index.resize(static_cast<size_t>(size));
+    frac.resize(static_cast<size_t>(size));
+    double scale = static_cast<double>(n) / size;
+    for (int d = 0; d < size; ++d) {
+        double f = (d + 0.5) * scale - 0.5;
+        int s = static_cast<int>(std::floor(f));
+        double t = f - s;
+        if (s < 0) {
+            s = 0;
+            t = 0;
+        }
+        if (s >= n - 1) {
+            s = n - 1;
+            t = 0;
+        }
+        index[d] = s;
+        frac[d] = static_cast<float>(t);
+    }
+}
+static std::unique_ptr<ci_result> run_anomaly(ci_engine &e, const uint8_t *pixels, int w, int h, size_t stride,
+                                              int format, const RunOptions &options) {
+    int sw = 0, sh = 0;
+    auto image = resize_area(to_rgb(pixels, w, h, stride, format), w, h, e.anomaly_scale, sw, sh);
+    int tw = static_cast<int>(e.image_shape[3]), th = static_cast<int>(e.image_shape[2]);
+    require(sw >= tw && sh >= th, "Image is smaller than one model tile after scaling");
+    auto xs = scan_starts(sw, tw, e.anomaly_stride), ys = scan_starts(sh, th, e.anomaly_stride);
+    size_t tiles = product(xs.size(), ys.size());
+    size_t rows = static_cast<size_t>(e.grid_rows), cols = static_cast<size_t>(e.grid_cols);
+    size_t cells = rows * cols, plane = product(size_t(tw), size_t(th));
+    std::vector<float> maps(product(tiles, cells));
+    size_t per_run = e.batch_dynamic ? 16 : 1;
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const char *in_name = e.inputs[0].c_str(), *out_name = e.outputs[0].c_str();
+    for (size_t first = 0; first < tiles; first += per_run) {
+        size_t n = std::min(per_run, tiles - first);
+        std::vector<float> batch(product(plane * 3, n));
+        for (size_t i = 0; i < n; ++i) {
+            size_t t = first + i;
+            int ox = xs[t % xs.size()], oy = ys[t / xs.size()];
+            float *dst = batch.data() + i * plane * 3;
+            for (int y = 0; y < th; ++y)
+                for (int x = 0; x < tw; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        dst[c * plane + size_t(y) * tw + x] =
+                            (image[((size_t(oy) + y) * sw + size_t(ox) + x) * 3 + c] / 255.0f - e.mean[c]) /
+                            e.stddev[c];
+        }
+        std::array<int64_t, 4> shape{static_cast<int64_t>(n), 3, th, tw};
+        auto input = Ort::Value::CreateTensor<float>(memory, batch.data(), batch.size(), shape.data(), 4);
+        auto output = e.session->Run(Ort::RunOptions{nullptr}, &in_name, &input, 1, &out_name, 1);
+        auto got = output[0].GetTensorTypeAndShapeInfo().GetShape();
+        require(got == std::vector<int64_t>{static_cast<int64_t>(n), e.grid_rows, e.grid_cols},
+                "Invalid anomaly_map shape");
+        auto values = output[0].GetTensorData<float>();
+        for (size_t i = 0; i < n * cells; ++i)
+            require(std::isfinite(values[i]) && values[i] >= 0, "Invalid anomaly_map values");
+        std::copy(values, values + n * cells, maps.begin() + first * cells);
+    }
+    // Image score: mean of the top_k largest patch distances.
+    size_t k = static_cast<size_t>(std::min<int64_t>(e.anomaly_top_k, static_cast<int64_t>(maps.size())));
+    std::vector<float> sorted = maps;
+    std::nth_element(sorted.begin(), sorted.end() - k, sorted.end());
+    double score = 0;
+    for (auto it = sorted.end() - k; it != sorted.end(); ++it)
+        score += *it;
+    score /= static_cast<double>(k);
+    double threshold = options.anomaly_threshold > 0 ? options.anomaly_threshold : e.anomaly_threshold;
+    // Anomaly map over the scaled image: tile grids resized to the tile and averaged where tiles overlap.
+    size_t pixels_out = product(sw, sh);
+    require(pixels_out <= (size_t(1) << 28), "Image too large for an anomaly map");
+    std::vector<float> sum(pixels_out, 0.0f);
+    std::vector<uint16_t> hits(pixels_out, 0);
+    std::vector<int> ix, iy;
+    std::vector<float> fx, fy;
+    linear_taps(static_cast<int>(cols), tw, ix, fx);
+    linear_taps(static_cast<int>(rows), th, iy, fy);
+    for (size_t t = 0; t < tiles; ++t) {
+        int ox = xs[t % xs.size()], oy = ys[t / xs.size()];
+        const float *m = maps.data() + t * cells;
+        for (int y = 0; y < th; ++y) {
+            size_t r0 = size_t(iy[y]), r1 = std::min(r0 + 1, rows - 1);
+            for (int x = 0; x < tw; ++x) {
+                size_t c0 = size_t(ix[x]), c1 = std::min(c0 + 1, cols - 1);
+                float top = m[r0 * cols + c0] + (m[r0 * cols + c1] - m[r0 * cols + c0]) * fx[x];
+                float bottom = m[r1 * cols + c0] + (m[r1 * cols + c1] - m[r1 * cols + c0]) * fx[x];
+                size_t p = (size_t(oy) + y) * sw + size_t(ox) + x;
+                sum[p] += top + (bottom - top) * fy[y];
+                ++hits[p];
+            }
+        }
+    }
+    for (size_t i = 0; i < pixels_out; ++i)
+        sum[i] /= std::max<uint16_t>(hits[i], 1);
+    std::vector<float> order = sum;
+    size_t mid = order.size() / 2;
+    std::nth_element(order.begin(), order.begin() + mid, order.end());
+    double median = order[mid];
+    if (order.size() % 2 == 0)
+        median = (median + *std::max_element(order.begin(), order.begin() + mid)) / 2;
+    double peak = *std::max_element(sum.begin(), sum.end());
+    double low = median, high = std::max(peak, threshold), range = std::max(high - low, 1e-6);
+    auto result = std::make_unique<ci_result>();
+    result->activation.resize(pixels_out);
+    for (size_t i = 0; i < pixels_out; ++i)
+        result->activation[i] = static_cast<float>(std::clamp((sum[i] - low) / range, 0.0, 1.0));
+    result->activation_width = sw;
+    result->activation_height = sh;
+    json data = {{"task", e.task},
+                 {"score", score},
+                 {"threshold", threshold},
+                 {"anomalous", score >= threshold},
+                 {"tiles", tiles},
+                 {"anomaly_map", {{"width", sw}, {"height", sh}}}};
+    result->text = data.dump();
+    return result;
+}
 static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
                                       size_t stride, int format, const float *params, size_t count,
                                       const RunOptions &options) {
-    require(pixels && w > 0 && h > 0 && w <= 32768 && h <= 32768 && format >= 0 && format <= 2,
-            "Invalid image buffer/format");
+    check_buffer(pixels, bytes, w, h, stride, format);
     int channels = format == 2 ? 1 : 3;
-    size_t row = product(w, channels), offset = product(h - 1, stride);
-    require(stride >= row && offset <= bytes && row <= bytes - offset, "Image buffer too small");
+    if (e.task == "features") {
+        require(!count, "Parameter count mismatch");
+        return run_features(e, pixels, bytes, w, h, stride, format, 1, 0);
+    }
+    if (e.task == "anomaly") {
+        require(!count, "Parameter count mismatch");
+        return run_anomaly(e, pixels, w, h, stride, format, options);
+    }
     require((!e.has_params || count == static_cast<size_t>(e.param_dim)) && (!count || params),
             "Parameter count mismatch");
     for (size_t i = 0; i < count; ++i)
@@ -768,6 +1267,13 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
                                           {"label", label(e, d.id)},
                                           {"confidence", d.score},
                                           {"box", d.box}});
+        data["coordinate_space"] = "original_image_pixels";
+    } else if (e.task == "instance_segmentation") {
+        auto output = infer(e, pixels, w, h, stride, format, params, count);
+        data["instances"] = instances(e, output, w, h, options, *result);
+        data["width"] = w;
+        data["height"] = h;
+        data["classes"] = e.classes;
         data["coordinate_space"] = "original_image_pixels";
     } else {
         size_t pixels_out = product(w, h);
@@ -851,6 +1357,41 @@ static std::unique_ptr<ci_result> run(ci_engine &e, const uint8_t *pixels, size_
         data["tiles"] = regions.size();
     result->text = data.dump();
     return result;
+}
+// Several equally sized images with the same options. Feature models run them together (see
+// run_features); other tasks run each image as ci_run_with_options would and the results are joined.
+static std::unique_ptr<ci_result> run_batch(ci_engine &e, const uint8_t *pixels, size_t bytes, int w, int h,
+                                            size_t stride, int format, size_t count, size_t image_stride,
+                                            const float *params, size_t param_count, const RunOptions &options) {
+    check_images(pixels, bytes, w, h, stride, format, count, image_stride);
+    if (e.task == "features") {
+        require(!param_count, "Parameter count mismatch");
+        return run_features(e, pixels, bytes, w, h, stride, format, count, image_stride);
+    }
+    size_t per_image = e.has_params ? static_cast<size_t>(e.param_dim) : 0;
+    require(param_count == product(per_image, count) && (!param_count || params), "Parameter count mismatch");
+    auto joined = std::make_unique<ci_result>();
+    json images = json::array();
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset = product(i, image_stride);
+        auto one = run(e, pixels + offset, bytes - offset, w, h, stride, format,
+                       per_image ? params + i * per_image : nullptr, per_image, options);
+        auto data = json::parse(one->text);
+        data.erase("task");
+        images.push_back(std::move(data));
+        joined->mask.insert(joined->mask.end(), one->mask.begin(), one->mask.end());
+        joined->confidence.insert(joined->confidence.end(), one->confidence.begin(), one->confidence.end());
+        if (!one->activation.empty()) {
+            require(joined->activation.empty() || (one->activation_width == joined->activation_width &&
+                                                   one->activation_height == joined->activation_height),
+                    "Activation map size changed between images");
+            joined->activation_width = one->activation_width;
+            joined->activation_height = one->activation_height;
+            joined->activation.insert(joined->activation.end(), one->activation.begin(), one->activation.end());
+        }
+    }
+    joined->text = json({{"task", e.task}, {"images", images}}).dump();
+    return joined;
 }
 uint32_t ci_abi_version(void) { return 1; }
 const char *ci_last_error(void) { return last_error.c_str(); }
@@ -955,7 +1496,33 @@ int ci_run_with_options(ci_engine *e, const uint8_t *pixels, size_t bytes, int32
         return 1;
     }
 }
+int ci_run_batch(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, int32_t h, size_t stride,
+                 int32_t format, size_t count, size_t image_stride, const float *params, size_t param_count,
+                 const char *options_json, ci_result **out) {
+    if (out)
+        *out = nullptr;
+    try {
+        last_error.clear();
+        require(e && out, "Null run argument");
+        std::lock_guard<std::mutex> lock(e->mutex);
+        auto options = parse_options(*e, options_json);
+        *out = run_batch(*e, pixels, bytes, w, h, stride, format, count, image_stride, params, param_count, options)
+                   .release();
+        return 0;
+    } catch (const std::exception &ex) {
+        last_error = ex.what();
+        return 1;
+    } catch (...) {
+        last_error = "Unknown native error";
+        return 1;
+    }
+}
 const char *ci_result_json(const ci_result *r) { return r ? r->text.c_str() : nullptr; }
+const float *ci_result_tensor(const ci_result *r, size_t *count) {
+    if (count)
+        *count = r && r->tensor ? r->tensor_size : 0;
+    return r ? r->tensor : nullptr;
+}
 const int32_t *ci_result_mask(const ci_result *r, size_t *count) {
     if (count)
         *count = r ? r->mask.size() : 0;
