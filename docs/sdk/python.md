@@ -22,17 +22,18 @@ with CurecoInference() as engine:
 分類は全クラスのclass_id・ラベル・信頼度を信頼度の高い順に並べたリスト（先頭が1位）、検出は検出結果リスト、
 セグメンテーションはmask（numpy.int32）などを含む辞書です。
 maskは入力画像解像度です。保存時にクラスIDを8bitへ無条件に縮めないでください。
-インスタンスセグメンテーションは、物体のリストinstancesと、物体番号のmask（numpy.int32、0は物体なし、kはinstancesのk番目）を含む辞書です。
+インスタンスセグメンテーションの結果は、物体のリストinstances、物体番号のmask（numpy.int32、0は物体なし、それ以外はその画素の物体のinstance_id）、画素ごとのマスク確率confidence（numpy.float32、物体なしの画素は0）を含む辞書です。instance_idは、信頼度の高い順に1、2、…と付く番号です。
 instancesの各要素には、instance_id・class_id・label・confidence・box（元画像座標xyxy）・area（画素数）が入ります。
 
 ```python
 result = engine.inference(image, mask_threshold=0.5)
 for item in result["instances"]:
     print(item["label"], item["area"])
-outline = result["mask"] == result["instances"][0]["instance_id"]  # 1個目の物体の画素
+if result["instances"]:
+    outline = result["mask"] == result["instances"][0]["instance_id"]  # 信頼度が最も高い物体の画素
 ```
 
-mask_thresholdは、物体の画素とみなすマスク確率（0より大きく1未満、既定0.5）です。
+mask_thresholdは、物体の画素とみなすマスク確率です。0より大きく1未満の値を指定します（既定0.5）。
 
 ## 小さな対象を拾うタイル推論
 
