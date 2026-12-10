@@ -9,6 +9,7 @@ ONNXメタデータcureco_contractにJSONで保存します。
 | classification | output: float32 [B,C] logits（任意でcam: float32 [B,C,h,w]） | 全クラスのラベル・信頼度（降順。任意で1位の判定根拠マップ） |
 | detection | boxes: float32、labels: int64、scores: float32 | 元画像座標xyxy・ラベル・信頼度 |
 | segmentation | output: float32 [B,C,H,W] logits | 元画像解像度のint32クラスIDマスク |
+| instance_segmentation | boxes: float32、labels: int64、scores: float32、masks: float32 [N,1,h,w] 枠内マスク確率 | 物体ごとの結果（元画像座標のbox（xyxy）・ラベル・信頼度・面積）と、元画像と同じ大きさのint32物体番号マスク |
 | features | features: float32 [B,C]、または [B,P,C] | 画像1枚につき1本のC次元特徴ベクトル、または画像を格子に分けた区画ごとのC次元特徴ベクトル（画像1枚につきP本） |
 | anomaly | anomaly_map: float32 [B,rows,cols] | 画像全体の異常スコア・判定と、0〜1の異常マップ |
 
@@ -39,6 +40,30 @@ mask_policyを指定する場合background_modeはimplicit/explicit、ignore_ind
 出力はfloat32 [B,C,h,w]で、Cはクラス数、h・wはモデル入力全体を覆う格子です（入力のstretch resizeにより元画像全体へ線形に対応します）。
 値は0以上で正規化しません。SDKは1位クラスの面を取り出し、その最大値で割って0〜1にして返します。
 宣言されていない追加出力、宣言と名前・並びが違う出力は拒否します。宣言のないモデルは従来どおり動作します。
+
+## インスタンスセグメンテーション（instance_segmentation）
+
+物体を1個ずつ見分け、物体ごとのマスクを返すタスクです。接している物体も別々に数え、物体ごとの面積（画素数）を返します。
+モデルが出力するのは、物体ごとの枠内マスク確率（グラフ出力masks）です。SDKはこれを、元画像と同じ大きさの物体番号マスク（結果のmask）にして返します。
+モデルのグラフ出力には、boxes・labels・scores・masksの4つをこの順に定義します。boxes・labels・scoresは物体検出と同じ形と意味です（[N,4]・[N]・[N]、またはバッチ軸付きの[1,N,4]・[1,N]・[1,N]）。
+masksはfloat32 [N,1,h,w]（バッチ軸付きなら[1,N,h,w]）で、物体ごとの枠の内側を覆う確率（0〜1）の格子です（N：物体の数、h・w：格子の行数・列数）。Mask R-CNNのマスクヘッドが出す[N,1,h,w]の確率を、変換せずそのままmasksとして出力できます。
+
+```json
+"output_semantics": {"boxes": "xyxy", "coordinate_space": "input_image_pixels", "labels": "zero_based_class_id",
+                     "scores": "confidence", "masks": "box_probability"},
+"nms": "inside_graph"
+```
+
+nmsは物体検出と同じです。inside_graphなら、重複した検出を除くNMS（非最大抑制）をモデルのグラフ内で済ませておきます。
+
+SDKは、信頼度がしきい値（confidence_threshold、既定0.25）以上の物体を信頼度の高い順に並べ、各マスクをboxesの枠の大きさへ双線形補間で拡大し、元画像上の枠の位置に置きます。
+マスク確率がmask_threshold（既定0.5）以上の画素に、その物体の番号を割り当てます。2つの物体が重なる画素には、信頼度の高い物体の番号を割り当てます。
+次のいずれかに当てはまる物体は、結果に含めません。
+- mask_threshold以上の画素が1つもない物体
+- mask_threshold以上の画素がすべて、信頼度のより高い別の物体の画素になった物体
+
+結果は、物体のリストinstancesと、元画像と同じ大きさのint32物体番号マスクです。instancesの各要素には、物体番号instance_id（画像ごとに、信頼度の高い順に1、2、…と付く番号）・class_id・label・confidence・box（元画像座標xyxy）・area（画素数）が入ります。物体番号マスクの値は、0が物体なし、それ以外がその画素の物体のinstance_idです。画素ごとの信頼度（ci_result_confidence、Pythonのconfidence）には、物体のある画素にはその物体のマスク確率、物体なしの画素には0が入ります。
+max_detectionsを指定すると、しきい値以上の物体のうち信頼度の高いものから最大max_detections個を結果に含めます（既定は上限なし）。タイル推論（tiling）を指定できるのは物体検出とセマンティックセグメンテーションです。インスタンスセグメンテーションは画像全体を1回で推論します。
 
 ## 特徴量の抽出（features）
 
@@ -110,7 +135,7 @@ SDKの処理の流れ：
 
 同じ大きさの複数画像を1回の呼び出しでまとめて推論できます（Cはci_run_batch、Pythonはinference_batchとextract_features、C#はInferBatch）。どのタスクでも使え、設定は全画像に共通です。
 
-- 分類・物体検出・セグメンテーション：1枚ずつ推論するときと同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
+- 分類・物体検出・セマンティックセグメンテーション・インスタンスセグメンテーション：1枚ずつ推論するときと同じ設定（信頼度のしきい値、タイル推論など）で順に推論し、画像ごとの結果を返します。補助入力を使う分類モデルには、画像ごとに補助入力の値を渡します。
 - 特徴量の抽出：img_tensorの先頭次元（バッチ軸）を次元名（例："batch"）で宣言したモデルは、全画像を1回のモデル実行でまとめて推論します。バッチ軸を1に固定したモデルは、1枚ずつ順に推論します。どちらの場合も、全画像の特徴ベクトルを、先頭の次元が画像数の1つの配列で返します。
 
 具体例はtests/integration/test_sdk.pyのwrite_modelとwrite_feature_modelで生成できます。

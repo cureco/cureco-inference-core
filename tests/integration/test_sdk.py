@@ -29,6 +29,21 @@ def write_model(path, task='classification', batched=False, empty=False, paramet
     elif task == 'segmentation':
         outputs = [H.make_tensor_value_info('output', T.FLOAT, ['batch', 3, 8, 12])]
         nodes = [H.make_node('Identity', ['img_tensor'], ['output'])]
+    elif task == 'instance_segmentation':
+        # Three objects in the 12x8 input: two that overlap (the more confident one keeps the shared pixels)
+        # and one below the default confidence threshold. Masks are 4x4 probabilities over each box.
+        inputs[0] = H.make_tensor_value_info('img_tensor', T.FLOAT, [1, 3, 8, 12])
+        full = np.ones((4, 4), np.float32)
+        left = np.zeros((4, 4), np.float32); left[:, :2] = 1
+        values = [np.array([[0, 0, 6, 8], [4, 0, 12, 8], [0, 0, 12, 8]], np.float32), np.array([1, 2, 0], np.int64),
+                  np.array([0.9, 0.8, 0.1], np.float32), np.stack([full, full, left])[:, None]]
+        if empty:
+            values = [v[:0] for v in values]
+        if batched:
+            values = [v[None] for v in values[:3]] + [values[3][:, 0][None]]
+        names = ['boxes', 'labels', 'scores', 'masks']
+        outputs = [H.make_tensor_value_info(n, T.INT64 if i == 1 else T.FLOAT, list(v.shape)) for i, (n, v) in enumerate(zip(names, values))]
+        nodes = [H.make_node('Constant', [], [n], value=numpy_helper.from_array(v)) for n, v in zip(names, values)]
     else:
         inputs[0] = H.make_tensor_value_info('img_tensor', T.FLOAT, [1, 3, 8, 12])
         values = [np.array([[1, 2, 11, 7], [0, 0, 3, 4]], np.float32), np.array([1, 2], np.int64), np.array([0.9, 0.1], np.float32)]
@@ -49,9 +64,11 @@ def write_model(path, task='classification', batched=False, empty=False, paramet
              preprocessing=dict(location='outside_graph', color='RGB', scale=1/255, normalization=None,
                                 resize=dict(mode='stretch', size=[8, 12], interpolation='bicubic', antialias=True)),
              output_semantics={'output': 'logits', 'class_axis': 1}, mask_policy=None, nms=None)
-    if task == 'detection':
+    if task in ('detection', 'instance_segmentation'):
         c['output_semantics'] = dict(boxes='xyxy', coordinate_space='input_image_pixels', labels='zero_based_class_id', scores='confidence')
         c['nms'] = 'not_applied' if batched else 'inside_graph'
+    if task == 'instance_segmentation':
+        c['output_semantics']['masks'] = 'box_probability'
     if activation_map:
         c['extensions'] = {'class_activation_map': {'output': 'cam', 'layout': 'NCHW', 'class_axis': 1,
                                                     'method': 'grad_cam', 'values': 'non_negative_unnormalized'}}
@@ -106,6 +123,70 @@ def test_segmentation(engine, tmp_path):
     assert result['mask'].shape == (17, 25)
     assert result['mask'].dtype == np.int32
     assert (result['mask'] == 1).all()
+
+
+@pytest.mark.parametrize('batched', [False, True])
+def test_instance_segmentation(engine, tmp_path, batched):
+    engine.load_model(str(write_model(tmp_path/'inst.onnx', 'instance_segmentation', batched)), ['CPUExecutionProvider'])
+    assert engine.model_type == 'instance_segmentation'
+    result = engine.inference(Image.new('RGB', (24, 16)), [])
+    assert result['task'] == 'instance_segmentation' and (result['width'], result['height']) == (24, 16)
+    mask = result['mask']
+    assert mask.shape == (16, 24) and mask.dtype == np.int32
+    first, second = result['instances']
+    assert (first['instance_id'], first['class_id'], first['label']) == (1, 1, 'green')
+    assert first['box'] == [0, 0, 12, 16] and second['box'] == [8, 0, 24, 16]
+    assert first['confidence'] == pytest.approx(0.9) and second['class_id'] == 2
+    # Each box is resampled onto the 24x16 image; the more confident object keeps the shared columns 8..11.
+    assert (mask[:, 1:11] == 1).all() and (mask[:, 13:23] == 2).all()
+    assert first['area'] == int((mask == 1).sum()) and second['area'] == int((mask == 2).sum())
+    assert result['confidence'][mask > 0].min() >= 0.5 and (result['confidence'][mask == 0] == 0).all()
+
+
+def test_instance_segmentation_options(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'inst.onnx', 'instance_segmentation')), ['CPUExecutionProvider'])
+    image = Image.new('RGB', (12, 8))
+    # The low-confidence third object lies under the other two, so it has no pixels left and is dropped.
+    low = engine.inference(image, confidence_threshold=0.05)
+    assert [i['class_id'] for i in low['instances']] == [1, 2]
+    one = engine.inference(image, max_detections=1)
+    assert len(one['instances']) == 1 and (one['mask'] == 1).sum() == one['instances'][0]['area']
+    strict = engine.inference(image, mask_threshold=0.99)
+    loose = engine.inference(image, mask_threshold=0.01)
+    assert strict['instances'][0]['area'] <= loose['instances'][0]['area']
+    for bad in (0, 1, 'x'):
+        with pytest.raises((RuntimeError, ValueError)):
+            engine.inference(image, mask_threshold=bad)
+    with pytest.raises((RuntimeError, ValueError)):
+        engine.inference(image, tiling=True)
+    batch = engine.inference_batch(np.zeros((2, 8, 12, 3), np.uint8))
+    single = engine.inference(np.zeros((8, 12, 3), np.uint8))
+    for got in batch:
+        assert got['instances'] == single['instances']
+        np.testing.assert_array_equal(got['mask'], single['mask'])
+
+
+def test_instance_segmentation_empty(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'inst.onnx', 'instance_segmentation', empty=True)), ['CPUExecutionProvider'])
+    result = engine.inference(Image.new('RGB', (5, 3)))
+    assert result['instances'] == [] and (result['mask'] == 0).all()
+
+
+@pytest.mark.parametrize('case', ['semantics', 'outputs', 'mask_rank'])
+def test_invalid_instance_models_rejected(engine, tmp_path, case):
+    def mutate(c, m):
+        if case == 'semantics': c['output_semantics']['masks'] = 'image_probability'
+        elif case == 'outputs': c['outputs'] = c['outputs'][:3]
+        else: c['outputs'][3]['shape'] = c['outputs'][3]['shape'][1:]
+    with pytest.raises((RuntimeError, ValueError)):
+        engine.load_model(str(write_model(tmp_path/'bad.onnx', 'instance_segmentation', mutate=mutate)),
+                          ['CPUExecutionProvider'])
+
+
+def test_mask_threshold_rejected_for_other_tasks(engine, tmp_path):
+    engine.load_model(str(write_model(tmp_path/'seg.onnx', 'segmentation')), ['CPUExecutionProvider'])
+    with pytest.raises((RuntimeError, ValueError)):
+        engine.inference(Image.new('RGB', (12, 8)), mask_threshold=0.5)
 
 
 def test_classification_activation_map(engine, tmp_path):
@@ -210,7 +291,7 @@ def test_native_mask_parity(tmp_path):
         np.testing.assert_array_equal(expected[ys[:,None],xs[None,:]], native.inference(image)['mask'])
 
 
-@pytest.mark.parametrize('task', ['classification', 'detection', 'segmentation'])
+@pytest.mark.parametrize('task', ['classification', 'detection', 'segmentation', 'instance_segmentation'])
 def test_c_cpp_dotnet(tmp_path, task):
     folder = os.environ.get('CURECO_EXAMPLES_DIR')
     if not folder: pytest.skip('Compiled examples not configured')
@@ -739,7 +820,7 @@ def test_invalid_anomaly_models_rejected(engine, tmp_path, case):
 if __name__ == '__main__':
     import sys
     directory = Path(sys.argv[1]); directory.mkdir(parents=True, exist_ok=True)
-    for task in ['classification', 'detection', 'segmentation']:
+    for task in ['classification', 'detection', 'segmentation', 'instance_segmentation']:
         write_model(directory/f'{task}.onnx', task)
     write_model(directory/'parameters.onnx', parameters=True)
     image = Image.new('RGB', (2, 2), (255, 0, 0))

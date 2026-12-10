@@ -40,6 +40,7 @@ Results depend on the task:
 - Classification: a list of every class with `class_id`, `label` and `confidence`, highest confidence first.
 - Object detection: a list of detections with `class_id`, `label`, `confidence` and `box` (`[x1, y1, x2, y2]` in original image pixels).
 - Semantic segmentation: a dictionary that includes `mask`, an int32 NumPy array (height × width) at the original image resolution.
+- Instance segmentation: a dictionary with `instances` (`instance_id`, `class_id`, `label`, `confidence`, `box` and `area` in pixels for each object, highest confidence first) and `mask`, an int32 NumPy array at the original image resolution where 0 is background and k is the k-th object.
 
 The model must contain a Cureco model contract: JSON in the ONNX metadata `cureco_contract` that describes the task,
 the image input (`img_tensor`, float32 NCHW, 3 channels, fixed size), the optional auxiliary numeric input (`param_tensor`), output semantics, preprocessing and class names.

@@ -23,7 +23,7 @@ Console.WriteLine(result.Data);
   bytes per row (`width * 3` for RGB/BGR without row padding), and `format` is `PixelFormat.RGB` (default),
   `PixelFormat.BGR` or `PixelFormat.Gray` (gray images are expanded to 3 channels). For models with the auxiliary numeric input `param_tensor`, pass the values as `parameters` (`float[]`).
 - `result.Data` is the result JSON (`JsonElement`) with the same fields as the Python result (`class_id`, `label`, `confidence`, and `box` for detection). `result.Mask` is the segmentation mask (`int[]`, row-major, original
-  image size) and null for other tasks. Both stay valid after the engine is disposed.
+  image size; for instance segmentation each pixel holds the object number, 0 = none, k = the k-th entry of `instances`) and null for other tasks. Both stay valid after the engine is disposed.
 - One engine can be called from several threads; the calls run one at a time.
 - Dispose the engine when finished.
 
