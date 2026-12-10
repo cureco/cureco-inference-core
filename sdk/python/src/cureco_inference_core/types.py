@@ -77,5 +77,14 @@ class FeaturesResult(TypedDict, total=False):
     features: NDArray[np.float32]    # (channels,) or (vectors, channels)
 
 
+class AnomalyResult(TypedDict):
+    task: Literal["anomaly"]
+    score: float                     # mean of the largest patch distances over the whole image
+    threshold: float                 # score at which the image counts as anomalous
+    anomalous: bool                  # score >= threshold
+    tiles: int                       # model tiles the image was scanned with
+    anomaly_map: NDArray[np.float32]  # (height, width) over the scanned (scaled) image, 0..1 (1 = most anomalous)
+
+
 InferenceResult: TypeAlias = (list[ClassificationResult] | list[DetectionResult] | SegmentationResult |
-                              InstanceSegmentationResult | FeaturesResult)
+                              InstanceSegmentationResult | FeaturesResult | AnomalyResult)
