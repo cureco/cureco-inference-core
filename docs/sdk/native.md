@@ -31,6 +31,7 @@ ci_create → ci_run → ci_result_destroy → ci_destroyの順で使用しま�
 結果JSONとint32 maskはci_result_destroyまで有効で、保持する場合はコピーします。
 判定根拠マップを持つ分類モデルでは、ci_result_activation_mapが1位クラスのfloat32格子（行優先、0〜1）と幅・高さを返します。
 結果JSONにはactivation_map（class_id、width、height）が入ります。持たないモデルではnullと0を返します。
+異常検知モデル（anomaly）では、結果JSONにscore・threshold・anomalous・tiles・anomaly_map（width、height）が入り、ci_result_activation_mapが0〜1の異常マップ（縮めた画像の大きさ、行優先）を返します。ci_run_with_optionsのanomaly_thresholdで、判定に使うしきい値を指定できます。
 同じ大きさの画像をimage_count枚並べたバッファをci_run_batchに渡すと、全画像に同じ設定を適用してまとめて推論します。どのタスクでも使え、設定のJSONはci_run_with_optionsと同じです。
 bytesには全画像分のバイト数を指定します。
 先頭を0として、i番目の画像はpixelsからi × image_strideバイト進んだ位置から始まります。image_strideは、ある画像の先頭から次の画像の先頭までのバイト数です。隙間なく並べた場合はheight × stride（strideは1行のバイト数）です。

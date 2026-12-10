@@ -76,6 +76,14 @@ crops = np.stack(windows)  # windows: 同じ大きさに切り出した画像の
 features = engine.extract_features(crops, color="BGR")      # NPC なら (N, P, C) float32
 ```
 
+異常検知モデル（anomaly）では、inference(image)が辞書（AnomalyResult）を返します。scoreが画像の異常スコア、thresholdが判定に使ったしきい値、anomalousが異常と判定したかどうか（score ≥ threshold）、anomaly_mapが0〜1の異常マップ（numpy.float32、形は(縮めた画像の高さ, 幅)、1が最も異常）です。anomaly_threshold=値を指定すると、モデルに記録されたしきい値の代わりにその値で判定します。
+
+```python
+result = engine.inference(image, color="BGR")
+print(result["anomalous"], result["score"], result["threshold"])
+heat = result["anomaly_map"]          # 元画像の大きさに引き伸ばして重ねる
+```
+
 inference(image)で画像1枚を推論すると、featuresを含む辞書（FeaturesResult）が返ります。featuresの形はNCなら(チャネル数,)、NPCなら(区画数, チャネル数)です。辞書にはlayoutも入ります。モデルがgridを宣言している場合はgridも入ります。
 
 補助入力にはinference(image, params=[...])を使用します。名前が定義されたモデルは辞書でも指定できます。

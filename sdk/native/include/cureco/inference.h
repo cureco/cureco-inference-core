@@ -44,6 +44,8 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
  *   max_detections        integer >= 0, 0 = unlimited; detections are sorted by confidence
  *   activation_map_class  integer class id; the activation map is computed for this class instead
  *                         of the top class (classification models with activation maps only)
+ *   anomaly_threshold     number > 0; judge with this score instead of the contract's threshold
+ *                         (anomaly models only)
  *   tiling                object; enables tiled (sliced) inference for detection/segmentation:
  *     tile_width, tile_height  window size in source pixels (1..32768); default = the contract's
  *                              extensions.tiling, else the model input size
@@ -53,7 +55,10 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
  *     metric     "ios" (intersection over smaller box, default) or "iou"
  *     threshold  (0,1], default 0.5
  * Tiled segmentation averages class probabilities where windows overlap.
- * Unknown keys are rejected. Result JSON has "tiles" when tiling was requested. */
+ * Unknown keys are rejected. Result JSON has "tiles" when tiling was requested.
+ * Anomaly models (task "anomaly") scan the whole image as the contract's extensions.anomaly_scan
+ * describes. Result JSON: {"task", "score", "threshold", "anomalous", "tiles",
+ * "anomaly_map": {"width", "height"}}; the 0..1 map is read with ci_result_activation_map. */
 CI_API int ci_run_with_options(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_t width,
                                int32_t height, size_t stride, int32_t format, const float *params,
                                size_t param_count, const char *options_json, ci_result **out);
@@ -82,7 +87,8 @@ CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
  * otherwise null. */
 CI_API const float *ci_result_confidence(const ci_result *result, size_t *count);
 /* Classification activation map of the top class (or of options' activation_map_class), float32 row-major, 0..1 (1 = strongest), when the
- * model declares the class_activation_map contract extension; otherwise null. The grid covers the
+ * model declares the class_activation_map contract extension; for anomaly models the anomaly map
+ * (0..1, 1 = most anomalous) over the scaled image; otherwise null. The grid covers the
  * whole input image. Owned by the result. */
 CI_API const float *ci_result_activation_map(const ci_result *result, int32_t *width, int32_t *height);
 CI_API void ci_result_destroy(ci_result *result);
