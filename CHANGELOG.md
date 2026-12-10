@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Instance segmentation (task `instance_segmentation`): models with `boxes`, `labels`, `scores` and box-relative
+  `masks` (Mask R-CNN style). The SDK pastes each mask onto the original image and returns the objects
+  (`instance_id`, `class_id`, `label`, `confidence`, `box`, `area`) with an int32 object-number mask and the
+  per-pixel mask probability. Run option `mask_threshold` (default 0.5). ABI stays v1.
+
 ## 0.4.0
 
 - Feature models (task `features`): the SDK returns the model's feature vectors as they are,

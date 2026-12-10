@@ -44,6 +44,8 @@ CI_API int ci_run(ci_engine *engine, const uint8_t *pixels, size_t bytes, int32_
  *   max_detections        integer >= 0, 0 = unlimited; detections are sorted by confidence
  *   activation_map_class  integer class id; the activation map is computed for this class instead
  *                         of the top class (classification models with activation maps only)
+ *   mask_threshold        number in (0,1), default 0.5 (instance segmentation only): mask probability from
+ *                         which a pixel belongs to an object
  *   tiling                object; enables tiled (sliced) inference for detection/segmentation:
  *     tile_width, tile_height  window size in source pixels (1..32768); default = the contract's
  *                              extensions.tiling, else the model input size
@@ -76,10 +78,12 @@ CI_API const char *ci_result_json(const ci_result *result);
 /* Features as float32, row-major in the JSON "shape"; otherwise null. Owned by the result.
  * ci_run on a feature model gives a batch of one. */
 CI_API const float *ci_result_tensor(const ci_result *result, size_t *count);
-/* Segmentation mask is int32, row-major, in original image coordinates; otherwise null. */
+/* Segmentation mask is int32, row-major, in original image coordinates; otherwise null.
+ * Instance segmentation: object numbers (0 = none, k = the k-th entry of the JSON "instances"); objects
+ * overlap nowhere, a shared pixel goes to the more confident object. */
 CI_API const int32_t *ci_result_mask(const ci_result *result, size_t *count);
-/* Segmentation per-pixel confidence of the mask class, float32 in [0,1], same layout as the mask;
- * otherwise null. */
+/* Segmentation per-pixel confidence of the mask class (instance segmentation: mask probability of the
+ * pixel's object, 0 where none), float32 in [0,1], same layout as the mask; otherwise null. */
 CI_API const float *ci_result_confidence(const ci_result *result, size_t *count);
 /* Classification activation map of the top class (or of options' activation_map_class), float32 row-major, 0..1 (1 = strongest), when the
  * model declares the class_activation_map contract extension; otherwise null. The grid covers the

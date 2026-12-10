@@ -175,7 +175,8 @@ class NativeInference:
         return self.model_info['task']
 
     def inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
-                  tiling=None, merge=None, max_detections=None, activation_map_class=None) -> InferenceResult:
+                  tiling=None, merge=None, max_detections=None, activation_map_class=None,
+                  mask_threshold=None) -> InferenceResult:
         """Run one image.
 
         tiling: None, True (model input size windows) or a dict with tile_width, tile_height,
@@ -185,11 +186,13 @@ class NativeInference:
         max_detections: keep at most this many detections, highest confidence first.
         activation_map_class: for classification models with activation maps, return the map of
         this class id instead of the top class (results[0]['activation_map'] still holds it).
+        mask_threshold: for instance segmentation models, the mask probability (0..1, default 0.5)
+        from which a pixel belongs to an object.
         """
         with self._lock:
             return self._inference(image, params, confidence_threshold=confidence_threshold, color=color,
                                    tiling=tiling, merge=merge, max_detections=max_detections,
-                                   activation_map_class=activation_map_class)
+                                   activation_map_class=activation_map_class, mask_threshold=mask_threshold)
 
     @staticmethod
     def _image(image, color):
@@ -220,7 +223,7 @@ class NativeInference:
         return np.ascontiguousarray(params, dtype=np.float32)
 
     @staticmethod
-    def _options(confidence_threshold, tiling, merge, max_detections, activation_map_class):
+    def _options(confidence_threshold, tiling, merge, max_detections, activation_map_class, mask_threshold=None):
         options = {'confidence_threshold': confidence_threshold}
         if tiling is not None and tiling is not False:
             options['tiling'] = {} if tiling is True else dict(tiling)
@@ -230,10 +233,12 @@ class NativeInference:
             options['max_detections'] = max_detections
         if activation_map_class is not None:
             options['activation_map_class'] = int(activation_map_class)
+        if mask_threshold is not None:
+            options['mask_threshold'] = float(mask_threshold)
         return options
 
     def _inference(self, image, params=(), *, confidence_threshold=0.25, color='RGB',
-                   tiling=None, merge=None, max_detections=None, activation_map_class=None):
+                   tiling=None, merge=None, max_detections=None, activation_map_class=None, mask_threshold=None):
         array, color = self._image(image, color)
         array = self._check_pixels(array, color, batch=False)
         values = self._parameters(params)
@@ -245,10 +250,12 @@ class NativeInference:
             result = ct.c_void_p()
             frame = (self._handle, array.ctypes.data, array.nbytes, array.shape[1], array.shape[0],
                      array.strides[0], {'RGB': 0, 'BGR': 1, 'GRAY': 2}[color], values.ctypes.data, values.size)
-            if tiling is None and merge is None and max_detections is None and activation_map_class is None:
+            if (tiling is None and merge is None and max_detections is None and activation_map_class is None
+                    and mask_threshold is None):
                 self._check(self._lib.ci_run(*frame, confidence_threshold, ct.byref(result)))
             else:
-                options = self._options(confidence_threshold, tiling, merge, max_detections, activation_map_class)
+                options = self._options(confidence_threshold, tiling, merge, max_detections, activation_map_class,
+                                        mask_threshold)
                 self._check(self._lib.ci_run_with_options(*frame, json.dumps(options).encode('utf-8'),
                                                           ct.byref(result)))
             try:
@@ -270,6 +277,8 @@ class NativeInference:
             return items
         if task == 'detection':
             return data['detections']
+        # Segmentation: class ID per pixel. Instance segmentation: instance number per pixel (0 = none,
+        # k = data['instances'][k - 1]); confidence is the probability of that class or instance.
         data = dict(data, task=task)
         plane = data['height'] * data['width']
         for key, read in (('mask', self._lib.ci_result_mask), ('confidence', self._lib.ci_result_confidence)):
@@ -312,14 +321,16 @@ class NativeInference:
         return result
 
     def inference_batch(self, images, params=None, *, confidence_threshold=0.25, color='RGB',
-                        tiling=None, merge=None, max_detections=None, activation_map_class=None):
+                        tiling=None, merge=None, max_detections=None, activation_map_class=None,
+                        mask_threshold=None):
         """Run several equally sized images with the same options; returns one inference() result per image.
 
         images: uint8 array (N, H, W, 3) for RGB/BGR or (N, H, W) for GRAY, or a sequence of such images.
         params: None, or one parameter vector (or name -> value dict) per image.
         Feature models run all images in one session run when their batch axis is dynamic.
         """
-        options = self._options(confidence_threshold, tiling, merge, max_detections, activation_map_class)
+        options = self._options(confidence_threshold, tiling, merge, max_detections, activation_map_class,
+                                mask_threshold)
         with self._lock:
             result = self._run_batch(images, params, color, options)
             try:
