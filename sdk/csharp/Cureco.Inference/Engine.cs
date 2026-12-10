@@ -46,7 +46,7 @@ public sealed record InferenceResult(JsonElement Data, int[]? Mask)
 {
     /// <summary>Segmentation per-pixel confidence of the mask class; null for other tasks.</summary>
     public float[]? Confidence { get; init; }
-    /// <summary>Top-class activation map, row-major, 0..1 (1 = strongest), over the whole input image; null when the model has none.</summary>
+    /// <summary>Top-class activation map, or the anomaly map of an anomaly model, row-major, 0..1 (1 = strongest), over the whole input image; null when the model has none.</summary>
     public float[]? ActivationMap { get; init; }
     public int ActivationMapWidth { get; init; }
     public int ActivationMapHeight { get; init; }

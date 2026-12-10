@@ -9,6 +9,12 @@
 
 ## 0.4.0
 
+- Anomaly models (task `anomaly`): models trained on normal images only give patch distances
+  per tile ([B,rows,cols], output `anomaly_map`). The SDK scans the whole image with the
+  contract's `extensions.anomaly_scan` (pixel-area shrink, overlapping tiles), scores it with the
+  mean of the largest distances, judges it against the model's threshold (run option
+  `anomaly_threshold` to override) and returns a 0..1 anomaly map through
+  `ci_result_activation_map` (Python `anomaly_map`, C# `ActivationMap`).
 - Feature models (task `features`): the SDK returns the model's feature vectors as they are,
   one vector per image (layout `NC`, [B,C]) or one per cell of a grid over the image
   (layout `NPC`, [B,P,C], optional `grid`). Python `extract_features`, C# `Features`,
