@@ -15,8 +15,37 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#endif
 using json = nlohmann::json;
 static thread_local std::string last_error;
+// Error text as valid UTF-8. ONNX Runtime passes Windows messages on in the system code page (for
+// example Japanese in CP932), which JSON and the language bindings cannot take.
+static std::string error_text(const std::exception &ex) {
+    std::string text = ex.what();
+    try {
+        (void)json(text).dump();
+        return text;
+    } catch (const json::type_error &) {
+    }
+#if defined(_WIN32)
+    std::wstring wide(text.size(), L'\0'); // never more UTF-16 units than bytes
+    wide.resize(MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()), wide.data(),
+                                    static_cast<int>(wide.size())));
+    std::string utf8(wide.size() * 3, '\0');
+    utf8.resize(WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                                    static_cast<int>(utf8.size()), nullptr, nullptr));
+    if (!utf8.empty())
+        return utf8;
+#endif
+    return json::parse(json(text).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+}
 // The const char * overload keeps checks inside per-value loops free of string allocations.
 static void require(bool ok, const char *message) {
     if (!ok)
@@ -32,9 +61,10 @@ static void only_keys(const json &object, std::initializer_list<const char *> al
         require(std::any_of(allowed.begin(), allowed.end(), [&](const char *k) { return item.key() == k; }),
                 "Unknown option: " + where + "." + item.key());
 }
+// Kept until the process ends, so that engines released late can still use it.
 static Ort::Env &environment() {
-    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "Cureco");
-    return env;
+    static Ort::Env *env = new Ort::Env(ORT_LOGGING_LEVEL_WARNING, "Cureco");
+    return *env;
 }
 static size_t product(size_t a, size_t b) {
     require(!b || a <= std::numeric_limits<size_t>::max() / b, "Image size overflow");
@@ -138,6 +168,26 @@ static void append_directml(Ort::SessionOptions &opts, int device_id) {
     require(api != nullptr, "DirectML provider API is unavailable");
     Ort::ThrowOnError(static_cast<const DmlApi *>(api)->append(opts, device_id));
 }
+// ONNX Runtime numbers DirectML devices in DXGI order, where 0 is the GPU of the primary display:
+// often the slow integrated one on a PC that also has a graphics card. Without a device_id, use the
+// GPU Windows ranks first for performance. Returns 0, the ONNX Runtime default, if that is unknown.
+static int default_directml_device() {
+#if defined(_WIN32)
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDXGIFactory6> factory;
+    ComPtr<IDXGIAdapter1> best, adapter;
+    DXGI_ADAPTER_DESC1 wanted{}, desc{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&best))) ||
+        FAILED(best->GetDesc1(&wanted)))
+        return 0;
+    for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf())); ++i)
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.AdapterLuid.LowPart == wanted.AdapterLuid.LowPart &&
+            desc.AdapterLuid.HighPart == wanted.AdapterLuid.HighPart)
+            return static_cast<int>(i);
+#endif
+    return 0;
+}
 static std::unordered_map<std::string, std::string> provider_options(const json &config,
                                                                      const std::string &provider) {
     std::unordered_map<std::string, std::string> values;
@@ -185,7 +235,8 @@ static std::unique_ptr<Ort::Session> open_session(const json &config, const char
             // DirectML does not support memory patterns or parallel execution.
             opts.DisableMemPattern();
             opts.SetExecutionMode(ORT_SEQUENTIAL);
-            append_directml(opts, config.value("device_id", 0));
+            append_directml(opts, config.contains("device_id") ? config.value("device_id", 0)
+                                                               : default_directml_device());
         } else if (generic_provider(provider))
             opts.AppendExecutionProvider(provider, provider_options(config, provider));
         else
@@ -255,7 +306,7 @@ static void load(ci_engine &e, const char *path, const char *options) {
             // Explicit requests fail loudly; auto moves on to the next device.
             if (selection == "explicit")
                 throw;
-            failures.push_back(providers.front() + ": " + ex.what());
+            failures.push_back(providers.front() + ": " + error_text(ex));
         }
     }
     if (!e.session) {
@@ -1400,7 +1451,7 @@ const char *ci_available_providers(void) {
         static const std::string text = json(Ort::GetAvailableProviders()).dump();
         return text.c_str();
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return nullptr;
     } catch (...) {
         last_error = "Unknown native error";
@@ -1418,7 +1469,7 @@ int ci_create(const char *path, const char *options, ci_engine **out) {
         *out = e.release();
         return 0;
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return 1;
     } catch (...) {
         last_error = "Unknown native error";
@@ -1447,7 +1498,7 @@ int ci_read_metadata(const char *path, ci_result **out) {
         *out = result.release();
         return 0;
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return 1;
     } catch (...) {
         last_error = "Unknown native error";
@@ -1469,7 +1520,7 @@ int ci_run(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, int32_t
         *out = run(*e, pixels, bytes, w, h, stride, format, params, count, options).release();
         return 0;
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return 1;
     } catch (...) {
         last_error = "Unknown native error";
@@ -1489,7 +1540,7 @@ int ci_run_with_options(ci_engine *e, const uint8_t *pixels, size_t bytes, int32
         *out = run(*e, pixels, bytes, w, h, stride, format, params, count, options).release();
         return 0;
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return 1;
     } catch (...) {
         last_error = "Unknown native error";
@@ -1510,7 +1561,7 @@ int ci_run_batch(ci_engine *e, const uint8_t *pixels, size_t bytes, int32_t w, i
                    .release();
         return 0;
     } catch (const std::exception &ex) {
-        last_error = ex.what();
+        last_error = error_text(ex);
         return 1;
     } catch (...) {
         last_error = "Unknown native error";

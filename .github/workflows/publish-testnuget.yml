@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease
+    if: github.repository == 'cureco/cureco-inference-core' && (github.event_name == 'workflow_dispatch' || github.event.release.prerelease)
     runs-on: windows-2022
     env:
       RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
@@ -34,6 +34,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -133,6 +135,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'

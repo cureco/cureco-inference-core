@@ -7,7 +7,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TOP = {".github", "sdk", "examples", "tests", "docs"}
-FILES = {"README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md", ".gitignore",
+FILES = {"README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md", ".gitattributes", ".gitignore",
          "Directory.Build.props", "mkdocs.yml"}
 FORBIDDEN = {".venv", ".git", "__pycache__", "bin", "obj", "build", "dist",
              "runtime", "artifacts", ".vs", ".pytest_cache"}

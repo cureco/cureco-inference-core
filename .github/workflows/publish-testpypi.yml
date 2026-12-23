@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   authenticate:
-    if: ${{ inputs.auth_only }}
+    if: ${{ github.repository == 'cureco/cureco-inference-core' && inputs.auth_only }}
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
@@ -40,7 +40,7 @@ jobs:
           python-version: '3.12'
       - run: python .github/scripts/check_pypi_auth.py testpypi
   verify:
-    if: ${{ !inputs.auth_only && (github.event_name == 'workflow_dispatch' || github.event.release.prerelease) }}
+    if: ${{ github.repository == 'cureco/cureco-inference-core' && !inputs.auth_only && (github.event_name == 'workflow_dispatch' || github.event.release.prerelease) }}
     runs-on: windows-2022
     env:
       RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}

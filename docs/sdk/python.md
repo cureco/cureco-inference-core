@@ -114,11 +114,11 @@ engine.load_model("model.onnx", ["CPUExecutionProvider"])      # CPUに固定
 engine.load_model("model.onnx", ["CUDAExecutionProvider", "CPUExecutionProvider"], device_id=1)
 ```
 
-Linux x64のCUDA版はcureco-inference-core-gpuです。両方を同じ環境に入れないでください。
+Linux x64のCUDA版はcureco-inference-core-gpuです。[GitHub Releases](https://github.com/cureco/cureco-inference-core/releases)からwheelをダウンロードします。`cureco-inference-core`と同じ環境に入れると競合するため、別の仮想環境（venvなど）に入れます。CUDA 13に対応したNVIDIAドライバーが必要です。次のどちらか一方を実行します。
 
 ```sh
-python -m pip install "cureco-inference-core-gpu[cuda]"   # CUDA/cuDNNもpipで導入
-python -m pip install cureco-inference-core-gpu           # CUDA/cuDNNが導入済みの環境
+python -m pip install "./cureco_inference_core_gpu-0.4.1-py3-none-manylinux_2_28_x86_64.whl[cuda]"   # CUDA 13・cuDNN 9もpipで導入
+python -m pip install ./cureco_inference_core_gpu-0.4.1-py3-none-manylinux_2_28_x86_64.whl           # CUDA 13・cuDNN 9が導入済みの環境
 ```
 
 詳細は[実行プロバイダ](providers.md)を参照してください。

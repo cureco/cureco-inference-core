@@ -3,7 +3,7 @@
 .NET 8以降・Windows x64。Cureco.Inference.Coreは共通ネイティブSDKを呼ぶバインディングです。
 
 ```xml
-<PackageReference Include="Cureco.Inference.Core" Version="0.4.0" />
+<PackageReference Include="Cureco.Inference.Core" Version="0.4.1" />
 ```
 
 NuGet.orgからインストールできます。プロジェクトのフォルダーで実行します。

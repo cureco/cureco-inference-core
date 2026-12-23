@@ -1,22 +1,15 @@
 name: Release
 
-# Merging a version change in sdk/python/pyproject.toml into main releases that
-# version: every package is built and tested, the GitHub Release is published
-# with the assets, checksums, catalog and .github/release-notes/<tag>.md, and
-# the PyPI and NuGet publishing workflows are started. A draft release that
-# already exists for the version is published as is, without rebuilding.
+# A new version on main is built and tested, and its packages are kept in a draft
+# release. The version tag publishes that draft: the tag message carries the
+# SHA-256 of the SHA256SUMS.txt that was reviewed, so only those files go out.
+# Publishing to PyPI and NuGet then starts.
 
 on:
   push:
     branches: [main]
-    # A change to this workflow also runs it; an already published version is left alone.
-    paths: [sdk/python/pyproject.toml, .github/workflows/release.yml]
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Version tag to release (for example v0.3.0); must match sdk/python/pyproject.toml
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -27,47 +20,33 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.repository == 'cureco/cureco-inference-core'
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.state.outputs.tag }}
-      mode: ${{ steps.state.outputs.mode }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      INPUT_TAG: ${{ inputs.tag }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - id: state
+      - id: version
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' sdk/python/pyproject.toml)
-          tag="v$version"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version $version"; exit 1; }
-          if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$tag" ]; then echo "$INPUT_TAG does not match pyproject ($tag)"; exit 1; fi
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' sdk/python/pyproject.toml)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version $tag"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then echo "$GITHUB_REF_NAME does not match $tag"; exit 1; fi
           [ -f ".github/release-notes/$tag.md" ] || { echo "Missing .github/release-notes/$tag.md"; exit 1; }
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
-            mode=$([ "$draft" = true ] && echo publish-draft || echo done)
-          else
-            mode=build
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "$tag: $mode"
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.mode == 'build'
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/validate.yml
 
-  release:
+  draft:
     needs: [prepare, build]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.mode != 'done' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
-      MODE: ${{ needs.prepare.outputs.mode }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -75,20 +54,47 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
-        if: needs.prepare.outputs.mode == 'build'
         with:
           pattern: reviewed-build-inputs-*
           path: artifacts
-      - name: Publish the GitHub Release
+      - name: Keep the packages in a draft release
         run: |
           set -euo pipefail
-          notes=".github/release-notes/$TAG.md"
-          if [ "$MODE" = build ]; then
-            python .github/scripts/release_assets.py --input artifacts --output release --tag "$TAG" --repository "$GITHUB_REPOSITORY"
-            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "Inference SDK and sample app ${TAG#v}" --notes-file "$notes"
-          else
-            gh release edit "$TAG" --notes-file "$notes" --draft=false
+          python .github/scripts/release_assets.py --input artifacts --output release --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+          if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "$state" = true ] || { echo "$TAG is already published"; exit 1; }
+            gh release delete "$TAG" --yes
           fi
+          gh release create "$TAG" release/* --draft --target "$GITHUB_SHA" --title "Inference SDK and sample app ${TAG#v}" --notes-file ".github/release-notes/$TAG.md"
+
+  publish:
+    needs: prepare
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check that the draft holds the reviewed files
+        run: |
+          set -euo pipefail
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          reviewed=$(gh api "repos/$GH_REPO/git/tags/$object" --jq .message | sed -n 's/^SHA256SUMS\.txt: //p')
+          [[ "$reviewed" =~ ^[0-9a-f]{64}$ ]] || { echo 'The tag does not name the reviewed files'; exit 1; }
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || { echo 'Expected a draft release'; exit 1; }
+          [ "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" ] || { echo 'The draft was built from another commit'; exit 1; }
+          gh release download "$TAG" --dir release
+          cd release
+          echo "$reviewed  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          # SHA256SUMS.txt lists every asset except itself and the catalog.
+          [ "$(ls | wc -l)" = "$(($(wc -l < SHA256SUMS.txt) + 2))" ] || { echo 'Unexpected release asset'; exit 1; }
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false --latest
       - name: Start registry publishing
         # Releases published with GITHUB_TOKEN do not trigger other workflows,
         # so the publishing workflows are started explicitly.

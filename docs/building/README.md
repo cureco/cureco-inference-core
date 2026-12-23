@@ -99,18 +99,30 @@ python .github/scripts/public_source.py                      # 公開ソース�
 - `CURECO_EXAMPLES_DIR`（C・C++）：ビルドしたC/C++最小サンプルの実行ファイルを集めたフォルダ
 - `CURECO_DOTNET_SMOKE`（C#）：ビルドしたC#最小サンプルの`Minimal.dll`のパス
 
+`tests/integration/test_provider_consistency.py`は、すべてのタスク（分類・活性化マップ・検出・セグメンテーション・
+インスタンスセグメンテーション・異常検知・特徴量・タイル推論）で、CPUの結果と自動選択（"auto"）および利用可能な
+各アクセラレータ（明示指定）の結果が許容誤差内で一致するかを確かめます。許容誤差はファイル冒頭のToleranceにあります
+（信頼度・スコア1e-4、0〜1のマップ2e-3、ボックス1ピクセル、マスクの一致99.9%以上）。同じプロバイダでの再実行、
+バッチと1枚ずつの推論、画像全体を覆う1枚のタイルとタイルなしの結果も比べます。
+比べたプロバイダは実行の最後に表示されます。一覧にあっても読み込めないプロバイダ（GPUのない環境のCUDAなど）は
+失敗にせず理由を表示します。環境変数`CURECO_REQUIRE_PROVIDERS`（カンマ区切り）に指定したプロバイダは、
+読み込めないとテストが失敗します。
+
 リリース前には、ソース・Gitの全履歴・依存物・ライセンス・生成したアーカイブを監査します。
 そのうえで、.NETやONNX Runtimeを入れていないPCで、Python・C・C++・C#の最小サンプル（C#は自己完結型で発行したもの）と簡易推論アプリが、SDKだけで動くことを確かめます。
 確かめる内容は、分類・物体検出・セマンティックセグメンテーションの推論と、簡易推論アプリの保存・起動設定・APIです。
 
 ## 公開
 
-`main`で`sdk/python/pyproject.toml`のバージョンを上げると、`.github/workflows/release.yml`が全配布物をビルド・テストし、GitHub Releasesにリリースを公開します。
-続けてPyPI（`publish-pypi.yml`）とNuGet.org（`publish-nuget.yml`）へ同じバージョンを公開します。どちらもTrusted Publishingを使います。
-`InferenceApp.exe`にはコード署名がないため、ZIPのファイル名に`unsigned`を付け、リリースノートに署名の状態を書き、`SHA256SUMS.txt`を添付します。
-詳しくは[パッケージの公開](publishing.md)にあります。
+1. リリースノート`.github/release-notes/v<バージョン>.md`と`CHANGELOG.md`に変更点を書き、[パッケージの公開](publishing.md)に挙げた全ファイルのバージョンを上げて、1つのコミットで`main`に入れます。
+2. `.github/workflows/release.yml`が全配布物をビルド・テストし、GitHub Releasesに下書きを作ります。`SHA256SUMS.txt`も自動で添付されます。公開前に`main`へもう一度pushすると、下書きは作り直されます。
+3. 下書きの配布物を確認し、`SHA256SUMS.txt`のSHA-256をメッセージに書いた注釈付きタグ`v<バージョン>`を、下書きの元になったコミットに付けてpushします。リリースが公開され、続けてPyPI（`publish-pypi.yml`）とNuGet.org（`publish-nuget.yml`）にも公開されます。
 
-ソースZIPは、検査済みのファイルだけから次のコマンドで作ります。作業フォルダをそのままZIPにすると、キャッシュ・データ・設定が混ざります。
+Linux x64のCUDA版wheelは、GitHub Releasesだけで配布します。
+`InferenceApp.exe`にはコード署名がないため、ZIPのファイル名に`unsigned`が付きます。リリースノートにも「コード署名なし」と書きます。
+タグの書式とPyPI・NuGet.orgの設定は[パッケージの公開](publishing.md)にあります。
+
+ソースZIPもリリースのときに自動で作られます。手元で作るときは次のコマンドを使います。検査済みのファイルだけが入ります。
 
 ```sh
 python .github/scripts/public_source.py --archive dist/cureco-inference-source.zip

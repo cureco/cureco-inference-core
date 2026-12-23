@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- On a Windows PC with two or more GPUs, DirectML now uses the GPU that Windows ranks as the most powerful when
+  `device_id` is not given.
+- On Windows with a display language other than English, automatic provider selection now falls back to the CPU when
+  a model cannot be loaded on the GPU. It used to stop with an error. Error messages are now always UTF-8.
+- On Linux, a process that uses the CPU first and then CUDA now exits normally. It used to abort on exit.
+
 ## 0.4.0
 
 - Instance segmentation (task `instance_segmentation`): models with `boxes`, `labels`, `scores` and box-relative
